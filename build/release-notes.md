@@ -1,7 +1,8 @@
-Etiket (sticker) yazıcısı desteği.
+Etiket yazıcısı için tasarım ve hizalama ayarları.
 
-- Bilgisayarda sürücüsü kurulu her etiket yazıcısı (Zebra, TSC, Xprinter, Godex, Argox, Brother, DYMO…) ve sürücüsüz TSPL, ZPL, EPL, ESC/POS etiket yazıcıları basabilir.
-- Etiketin Türkçe harfleri, logosu ve QR kodu her yazıcıda aynı çıkar.
-- Etiket yazıcısı Yönetim → Donanım'dan tanımlanır; kasadaki "Etiket bas" ve çocuk oyun alanı etiketi Ari Adisyon'un bir sonraki güncellemesiyle gelir.
+- Hazır etiket tasarımları: çerçeve, siyah bant, iki sütunlu satır ve barkod. "Sığdır" seçilen yazı etiketin enini doldurur.
+- İnce ayar: etiketteki yazı bir yana kaymışsa Ari Adisyon'dan milimetreyle sağa/sola, yukarı/aşağı kaydırılır.
+- Ruloya tanıt: TSPL dilindeki etiket yazıcıları (Xprinter, TSC, Gprinter) etiketin nerede başladığını kendisi bulur; yazının iki etikete bölünmesi önlenir.
+- Bu ayarlar Ari Adisyon'da Yönetim → Donanım → etiket yazıcısı → Düzenle ekranındadır.
 
 Yazıcı ve yazarkasa ayarlarınız değişmedi.
