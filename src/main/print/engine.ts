@@ -1,7 +1,7 @@
 import type { LabelJob, PrintJob, PrinterConfig } from '../../shared/types';
 import { log } from '../logger';
 import { EscPosBuilder, renderTicket } from './escpos';
-import { encodeLabel, toMono } from './label/encode';
+import { encodeLabel, encodeTsplCalibrate, toMono } from './label/encode';
 import { calibrationBlock, serverStyleTestSlip, serverTicketBytes } from './server-escpos';
 import { printOverNetwork, probeNetworkPrinter } from './network-driver';
 import { NotRetryablePrintError } from './print-errors';
@@ -80,6 +80,12 @@ export class PrintEngine {
    */
   private async printLabel(job: PrintJob, labelJob: LabelJob, printer: PrinterConfig): Promise<void> {
     if (!this.labels) throw new NotRetryablePrintError('Bu ajan etiket çizemiyor');
+    if (labelJob.calibrate === true) {
+      // Doğrulama yalnız TSPL'e izin verir; ham bayt bir kez gider (kopya yok, çizim yok).
+      await this.send(printer, encodeTsplCalibrate());
+      log.info('label printer calibrated', { jobId: job.jobId, route: job.route });
+      return;
+    }
     const copies = Math.max(1, Math.min(job.copies || 1, MAX_LABEL_COPIES));
     let sendOnce: () => Promise<void>;
     if (labelJob.language === 'DRIVER') {

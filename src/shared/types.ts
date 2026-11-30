@@ -173,20 +173,40 @@ export interface TicketModel {
 export const LABEL_LANGUAGES = ['DRIVER', 'TSPL', 'ZPL', 'EPL', 'ESCPOS'] as const;
 export type LabelLanguage = (typeof LABEL_LANGUAGES)[number];
 
-export const LABEL_TEXT_SIZES = ['S', 'M', 'L', 'XL'] as const;
+/** `FIT` (0.3.37): satır etiketin genişliğini doldurur (büyük numara); yüksekliği etiketle sınırlı. */
+export const LABEL_TEXT_SIZES = ['S', 'M', 'L', 'XL', 'FIT'] as const;
 export type LabelTextSize = (typeof LABEL_TEXT_SIZES)[number];
+
+/** İki sütunlu satırın bir yanı. `FIT` burada yok (iki yan tek satırda). */
+export const LABEL_PART_SIZES = ['S', 'M', 'L', 'XL'] as const;
+export type LabelPartSize = (typeof LABEL_PART_SIZES)[number];
+export interface LabelTextPart {
+  text: string;
+  size: LabelPartSize;
+  bold?: boolean;
+}
 
 export const LABEL_ALIGNS = ['left', 'center', 'right'] as const;
 export type LabelAlign = (typeof LABEL_ALIGNS)[number];
 
 /** Şablon öğesi — alanları sunucuda ÇÖZÜLMÜŞ, düz metin. Sıra = etiketteki sıra. */
 export type LabelElement =
-  | { type: 'text'; text: string; size: LabelTextSize; bold?: boolean; align?: LabelAlign }
+  /** `inverse` (0.3.37): siyah bant üstünde beyaz yazı. */
+  | { type: 'text'; text: string; size: LabelTextSize; bold?: boolean; align?: LabelAlign; inverse?: boolean }
+  /** İki sütunlu satır (0.3.37): sol yaslı + sağ yaslı, ör. "No 12 | 17:54". */
+  | { type: 'row'; left: LabelTextPart; right: LabelTextPart }
   /** QR'ı sunucu üretir (`qrcode`); satır satır '0'/'1' (1 = siyah modül). Ajan SVG çizer. */
   | { type: 'qr'; rows: string[] }
+  /**
+   * Çizgi barkod (0.3.37): sunucu kodlar (Code 128 / EAN-13), ajana yalnız modül dizisi
+   * gelir ('1' = siyah çubuk modülü). `text` altına basılan okunur değer.
+   */
+  | { type: 'barcode'; bars: string; text?: string }
   /** `data:image/png;base64,…` — sunucunun küçülttüğü işletme logosu. */
   | { type: 'logo'; src: string }
-  | { type: 'line' };
+  | { type: 'line' }
+  /** Etiketin çevresine çerçeve (0.3.37); sıradan bağımsız, en çok bir tane. */
+  | { type: 'frame' };
 
 export interface LabelJob {
   language: LabelLanguage;
@@ -201,6 +221,17 @@ export interface LabelJob {
    * düzeltilir — ajan sürümü gerekmeden.
    */
   invert?: boolean;
+  /**
+   * İnce ayar (0.3.37): içerik okuma yönünde sağa (+X) / aşağı (+Y) kaydırılır, mm.
+   * Yazıcı etiketi biraz kaydırıyorsa (kâğıt kılavuzu, sensör) hizalama etiketiyle bulunur.
+   */
+  shiftXmm?: number;
+  shiftYmm?: number;
+  /**
+   * Yazıcıyı ruloya tanıt (0.3.37): basmaz, kâğıdı sensörden geçirip etiket ve boşluk
+   * ölçüsünü yazıcıya buldurur (TSPL `GAPDETECT`). Yalnız TSPL; `elements` boş.
+   */
+  calibrate?: boolean;
   elements: LabelElement[];
 }
 
