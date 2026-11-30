@@ -1,6 +1,7 @@
 import {
   LABEL_ALIGNS,
   LABEL_LANGUAGES,
+  LABEL_PART_SIZES,
   LABEL_TEXT_SIZES,
   type LabelElement,
   type LabelJob,
@@ -23,10 +24,17 @@ export const LABEL_LIMITS = {
   qrModules: 177,
   /** ~220 KB PNG. */
   logoChars: 300_000,
+  /** İnce ayar kaydırma, mm (iki yön). */
+  shiftMm: [-10, 10],
+  /** Barkod modül sayısı: EAN-13 95, 48 karakterlik Code 128 ~560. */
+  barcodeModules: [20, 700],
+  barcodeText: 48,
 } as const;
 
 const PNG_DATA_URL = /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/;
 const QR_ROW = /^[01]+$/;
+/** Barkod: siyahla başlar, siyahla biter (sessiz bölgeyi ajan ekler). */
+const BARS = /^1[01]*1$/;
 
 function inRange(value: unknown, [min, max]: readonly [number, number]): boolean {
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
@@ -40,19 +48,45 @@ function onlyKeys(value: Record<string, unknown>, keys: readonly string[]): bool
   return Object.keys(value).every((key) => keys.includes(key));
 }
 
+function isPart(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const part = value as Record<string, unknown>;
+  return (
+    onlyKeys(part, ['text', 'size', 'bold']) &&
+    typeof part.text === 'string' &&
+    part.text.length <= LABEL_LIMITS.text &&
+    isOneOf(part.size, LABEL_PART_SIZES) &&
+    (part.bold === undefined || typeof part.bold === 'boolean')
+  );
+}
+
 function isElement(value: unknown): value is LabelElement {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const el = value as Record<string, unknown>;
   switch (el.type) {
     case 'text':
       return (
-        onlyKeys(el, ['type', 'text', 'size', 'bold', 'align']) &&
+        onlyKeys(el, ['type', 'text', 'size', 'bold', 'align', 'inverse']) &&
         typeof el.text === 'string' &&
         el.text.length <= LABEL_LIMITS.text &&
         isOneOf(el.size, LABEL_TEXT_SIZES) &&
         (el.bold === undefined || typeof el.bold === 'boolean') &&
-        (el.align === undefined || isOneOf(el.align, LABEL_ALIGNS))
+        (el.align === undefined || isOneOf(el.align, LABEL_ALIGNS)) &&
+        (el.inverse === undefined || typeof el.inverse === 'boolean')
       );
+    case 'row':
+      return onlyKeys(el, ['type', 'left', 'right']) && isPart(el.left) && isPart(el.right);
+    case 'barcode':
+      return (
+        onlyKeys(el, ['type', 'bars', 'text']) &&
+        typeof el.bars === 'string' &&
+        el.bars.length >= LABEL_LIMITS.barcodeModules[0] &&
+        el.bars.length <= LABEL_LIMITS.barcodeModules[1] &&
+        BARS.test(el.bars) &&
+        (el.text === undefined || (typeof el.text === 'string' && el.text.length <= LABEL_LIMITS.barcodeText))
+      );
+    case 'frame':
+      return onlyKeys(el, ['type']);
     case 'qr': {
       if (!onlyKeys(el, ['type', 'rows']) || !Array.isArray(el.rows)) return false;
       const rows = el.rows as unknown[];
@@ -80,8 +114,9 @@ function isElement(value: unknown): value is LabelElement {
 export function isLabelJob(value: unknown): value is LabelJob {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const job = value as Record<string, unknown>;
-  if (!onlyKeys(job, ['language', 'widthMm', 'heightMm', 'gapMm', 'dpi', 'rotate', 'invert', 'elements'])) return false;
-  return (
+  const keys = ['language', 'widthMm', 'heightMm', 'gapMm', 'dpi', 'rotate', 'invert', 'shiftXmm', 'shiftYmm', 'calibrate', 'elements'];
+  if (!onlyKeys(job, keys)) return false;
+  const base =
     isOneOf(job.language, LABEL_LANGUAGES) &&
     inRange(job.widthMm, LABEL_LIMITS.widthMm) &&
     inRange(job.heightMm, LABEL_LIMITS.heightMm) &&
@@ -89,10 +124,20 @@ export function isLabelJob(value: unknown): value is LabelJob {
     (job.dpi === 203 || job.dpi === 300) &&
     (job.rotate === undefined || job.rotate === 0 || job.rotate === 180) &&
     (job.invert === undefined || typeof job.invert === 'boolean') &&
-    Array.isArray(job.elements) &&
-    job.elements.length > 0 &&
-    job.elements.length <= LABEL_LIMITS.elements &&
-    job.elements.every(isElement)
+    (job.shiftXmm === undefined || inRange(job.shiftXmm, LABEL_LIMITS.shiftMm)) &&
+    (job.shiftYmm === undefined || inRange(job.shiftYmm, LABEL_LIMITS.shiftMm)) &&
+    (job.calibrate === undefined || typeof job.calibrate === 'boolean') &&
+    Array.isArray(job.elements);
+  if (!base) return false;
+  const elements = job.elements as unknown[];
+  // Ruloya tanıtma: basılacak bir şey yok; yalnız TSPL (`GAPDETECT`) ve boşluklu etiket.
+  if (job.calibrate === true) return job.language === 'TSPL' && (job.gapMm as number) > 0 && elements.length === 0;
+  return (
+    elements.length > 0 &&
+    elements.length <= LABEL_LIMITS.elements &&
+    elements.every(isElement) &&
+    elements.filter((el) => (el as { type: string }).type === 'frame').length <= 1 &&
+    elements.some((el) => (el as { type: string }).type !== 'frame')
   );
 }
 

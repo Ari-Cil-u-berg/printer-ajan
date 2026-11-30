@@ -124,6 +124,16 @@ export function encodeEscPos(job: LabelJob, bmp: MonoBitmap): Buffer {
   return Buffer.concat([header, payload(bmp, 'ESCPOS', job.invert === true), feed]);
 }
 
+/**
+ * Yazıcıyı ruloya tanıt (0.3.37). TSC TSPL/TSPL2 kılavuzu, GAPDETECT: "feeds the paper through
+ * the gap sensor in an effort to determine the paper and gap sizes"; parametresiz verilince yazıcı
+ * ölçüyü kendisi bulur. Basmaz; birkaç etiket ilerletip etiket başında durur. Önce bir satır sonu:
+ * yarım kalmış bir önceki komut bitsin.
+ */
+export function encodeTsplCalibrate(): Buffer {
+  return Buffer.from('\r\nGAPDETECT\r\n', 'ascii');
+}
+
 export function encodeLabel(job: LabelJob, bmp: MonoBitmap): Buffer {
   switch (job.language) {
     case 'TSPL':

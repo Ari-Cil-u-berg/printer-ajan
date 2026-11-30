@@ -7,8 +7,8 @@ import net from 'node:net';
 import test from 'node:test';
 import { isPrintJob } from '../dist/main/connection.js';
 import { PrintEngine } from '../dist/main/print/engine.js';
-import { encodeEpl, encodeEscPos, encodeLabel, encodeTspl, encodeZpl, toMono } from '../dist/main/print/label/encode.js';
-import { escapeHtml, labelHtml, qrPath, qrSideMm, QR_QUIET } from '../dist/main/print/label/html.js';
+import { encodeEpl, encodeEscPos, encodeLabel, encodeTspl, encodeTsplCalibrate, encodeZpl, toMono } from '../dist/main/print/label/encode.js';
+import { barcodeSizeMm, BARCODE_QUIET, boldWidthEm, contentTransform, escapeHtml, fitMaxHeightMm, labelHtml, qrPath, qrSideMm, QR_QUIET } from '../dist/main/print/label/html.js';
 import { isLabelJob, labelDots } from '../dist/main/print/label/validate.js';
 
 const QR21 = Array.from({ length: 21 }, (_, y) => (y % 2 ? '1'.repeat(21) : '0'.repeat(21)));
@@ -218,4 +218,121 @@ test('motor: sürücü yolu yalnız kurulu yazıcıya; ağ adresinde kalıcı ha
   // Çizicisi olmayan motor (eski kurulum yolu) etiketi kalıcı hatayla düşürür.
   const bare = new PrintEngine(() => ({ printer: { target: { kind: 'spooler', printerName: 'x' }, codepage: 'CP857', width: 42, cut: false }, label: 'Etiket' }));
   await assert.rejects(bare.print({ jobId: 'l4', station: 'CASHIER', copies: 1, label: label() }), permanent);
+});
+
+// ── 0.3.37: tasarım öğeleri, ince ayar, ruloya tanıtma (30.11.2026) ───────────────────────
+
+const BARS = '1' + '01'.repeat(30) + '1';
+
+test('isLabelJob 0.3.37: FIT, bant, iki sütun, barkod, çerçeve, kaydırma', () => {
+  assert.equal(isLabelJob(label({ elements: [{ type: 'text', text: 'No 12', size: 'FIT', bold: true, inverse: true }] })), true);
+  assert.equal(
+    isLabelJob(label({ elements: [{ type: 'row', left: { text: 'No 12', size: 'L', bold: true }, right: { text: '17:54', size: 'M' } }] })),
+    true,
+  );
+  assert.equal(isLabelJob(label({ elements: [{ type: 'barcode', bars: BARS, text: '869022311122' }] })), true);
+  assert.equal(isLabelJob(label({ elements: [{ type: 'frame' }, { type: 'text', text: 'a', size: 'S' }] })), true);
+  assert.equal(isLabelJob(label({ shiftXmm: -2.5, shiftYmm: 10 })), true);
+
+  // İki sütunda FIT yok; bilinmeyen alan, eksik yan ret.
+  assert.equal(isLabelJob(label({ elements: [{ type: 'row', left: { text: 'a', size: 'FIT' }, right: { text: 'b', size: 'S' } }] })), false);
+  assert.equal(isLabelJob(label({ elements: [{ type: 'row', left: { text: 'a', size: 'S', color: 'red' }, right: { text: 'b', size: 'S' } }] })), false);
+  assert.equal(isLabelJob(label({ elements: [{ type: 'row', left: { text: 'a', size: 'S' } }] })), false);
+  // Barkod: yalnız 0/1, siyahla başlar ve biter, sınırlı uzunluk ve metin.
+  for (const bars of ['0' + BARS, BARS + '0', '1x1'.repeat(10), '1'.repeat(10), '1'.repeat(701)]) {
+    assert.equal(isLabelJob(label({ elements: [{ type: 'barcode', bars }] })), false, bars.slice(0, 12));
+  }
+  assert.equal(isLabelJob(label({ elements: [{ type: 'barcode', bars: BARS, text: 'x'.repeat(49) }] })), false);
+  // Çerçeve en çok bir; yalnız çerçeve basılacak bir şey değil.
+  assert.equal(isLabelJob(label({ elements: [{ type: 'frame' }, { type: 'frame' }, { type: 'line' }] })), false);
+  assert.equal(isLabelJob(label({ elements: [{ type: 'frame' }] })), false);
+  assert.equal(isLabelJob(label({ elements: [{ type: 'frame', width: 2 }, { type: 'line' }] })), false);
+  // Kaydırma ±10 mm.
+  assert.equal(isLabelJob(label({ shiftXmm: 11 })), false);
+  assert.equal(isLabelJob(label({ shiftYmm: '2' })), false);
+});
+
+test('isLabelJob: ruloya tanıtma yalnız TSPL, boşluklu etiket, öğesiz', () => {
+  assert.equal(isLabelJob(label({ calibrate: true, elements: [] })), true);
+  assert.equal(isLabelJob(label({ calibrate: true, elements: [{ type: 'line' }] })), false, 'basılacak öğe olmaz');
+  assert.equal(isLabelJob(label({ calibrate: true, elements: [], language: 'ZPL' })), false);
+  assert.equal(isLabelJob(label({ calibrate: true, elements: [], language: 'DRIVER' })), false);
+  assert.equal(isLabelJob(label({ calibrate: true, elements: [], gapMm: 0 })), false, 'sürekli rulo');
+  assert.equal(isLabelJob(label({ calibrate: 'yes', elements: [] })), false);
+});
+
+test('TSPL ruloya tanıt: yalnız GAPDETECT (TSC kılavuzu), resim yok', () => {
+  assert.equal(encodeTsplCalibrate().toString('ascii'), '\r\nGAPDETECT\r\n');
+});
+
+test('labelHtml 0.3.37: FIT SVG textLength, bant, iki sütun, barkod, çerçeve; metin kaçışlanır', () => {
+  const html = labelHtml(
+    label({
+      widthMm: 58,
+      heightMm: 40,
+      elements: [
+        { type: 'frame' },
+        { type: 'text', text: 'No <12>', size: 'FIT', bold: true },
+        { type: 'text', text: 'PERL', size: 'M', inverse: true },
+        { type: 'row', left: { text: 'Giriş & çıkış', size: 'S' }, right: { text: '18:54', size: 'M', bold: true } },
+        { type: 'barcode', bars: BARS, text: '<x>' },
+      ],
+    }),
+  );
+  assert.ok(!html.includes('<12>') && html.includes('No &lt;12&gt;'));
+  assert.match(html, /textLength="\d+" lengthAdjust="spacingAndGlyphs"/);
+  assert.match(html, new RegExp(`max-height:${fitMaxHeightMm({ heightMm: 40 })}mm`));
+  assert.match(html, /class="t i"/);
+  assert.match(html, /class="r"><span class="rl"[^>]*>Giriş &amp; çıkış<\/span><span class="rr"/);
+  assert.match(html, new RegExp(`viewBox="-${BARCODE_QUIET} 0 ${BARS.length + BARCODE_QUIET * 2} 1"`));
+  assert.ok(html.includes('<div class="bt">&lt;x&gt;</div>'));
+  assert.match(html, /\.p\{border:0\.4mm solid #000/);
+  // Çerçevesiz etikette çerçeve kuralı yok.
+  assert.ok(!labelHtml(label()).includes('border:0.4mm solid'));
+});
+
+test('boldWidthEm: Arial Bold ölçüleri, Türkçe harf temel harf genişliğinde', () => {
+  assert.equal(boldWidthEm('12'), 1.112);
+  assert.equal(boldWidthEm('No 1'), (722 + 611 + 278 + 556) / 1000);
+  assert.equal(boldWidthEm('Şİ'), boldWidthEm('SI'));
+  assert.equal(boldWidthEm(''), 0.3, 'boş metin sıfır genişlik vermez (viewBox)');
+});
+
+test('barkod: modül başına tam sayı nokta, sessiz bölge, etikete sığar', () => {
+  const job = { widthMm: 58, heightMm: 40, dpi: 203 };
+  const { width, height } = barcodeSizeMm(95, job); // EAN-13
+  const total = 95 + BARCODE_QUIET * 2;
+  const perModule = Math.round(((width / 25.4) * 203) / total);
+  assert.ok(perModule >= 2 && perModule <= 3, `modül ${perModule} nokta`);
+  assert.ok(width <= 58 - 3, 'kullanılabilir genişliği aşmaz');
+  assert.ok(height >= 6 && height <= 14);
+  // Dar etikette uzun barkod 1 noktaya iner ama yine sığar.
+  const narrow = barcodeSizeMm(560, { widthMm: 40, heightMm: 30, dpi: 203 });
+  assert.ok(narrow.width <= 40 - 3);
+});
+
+test('contentTransform: kaydırma okuma yönünde, döndürmeden sonra', () => {
+  assert.equal(contentTransform({ rotate: 0 }), '');
+  assert.equal(contentTransform({ rotate: 180 }), 'transform:rotate(180deg);');
+  assert.equal(contentTransform({ shiftXmm: 1.5, shiftYmm: -2 }), 'transform:translate(1.5mm,-2mm);');
+  assert.equal(contentTransform({ rotate: 180, shiftXmm: 1 }), 'transform:rotate(180deg) translate(1mm,0mm);');
+});
+
+test('motor: ruloya tanıt — çizim yok, tek gönderim, yalnız GAPDETECT', async () => {
+  const printer = await fakePrinter();
+  const renderer = fakeRenderer();
+  try {
+    const engine = new PrintEngine(
+      () => ({ printer: { target: { kind: 'network', host: '127.0.0.1', port: printer.port }, codepage: 'CP857', width: 42, cut: true }, label: 'Etiket' }),
+      renderer,
+    );
+    await engine.print({ jobId: 'c1', station: 'CASHIER', copies: 3, label: label({ calibrate: true, elements: [] }) });
+    await waitFor(() => printer.received.length === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(printer.received.length, 1, 'kopya sayısı yok sayılır');
+    assert.equal(renderer.calls.bitmap, 0);
+    assert.equal(printer.received[0].toString('ascii'), '\r\nGAPDETECT\r\n');
+  } finally {
+    await printer.stop();
+  }
 });
