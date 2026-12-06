@@ -18,6 +18,7 @@ import {
   type OfflineOrder,
   type OfflineOrderItem,
   type OfflinePermission,
+  type OfflinePrinterRoute,
   type OfflineSnapshot,
   type OfflineStation,
   type SignedOfflineOp,
@@ -131,6 +132,11 @@ export interface TicketRequest {
    * `printItemMoves` / `printItemCancels`, varsayılan açık).
    */
   only?: 'printItemMoves' | 'printItemCancels';
+  /**
+   * Kapanışın kendiliğinden hesap fişi (FİŞ düğmesi değil): kasa yazıcısının
+   * "ödeme alınınca hesap fişi" ayarı kapalıysa basılmaz (`autoBillAllowed`).
+   */
+  auto?: boolean;
 }
 
 export interface ApplyResult {
@@ -397,6 +403,8 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
    * hesaplar (aktarım sırasında yeni görüntü gelse ya da şube ayarı değişse de).
    */
   let feeSnapshotId: string | undefined;
+  /** Sessiz ayakta satışa varsayılan ücret kondu (`SignedOfflineOp.feeDefault`). */
+  let feeDefault = false;
   /** Sonucun gösterdiği adisyon (taşımada hedef). */
   let resultOrderId = 'orderRef' in op ? op.orderRef : undefined;
 
@@ -584,6 +592,8 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
       if (built.error) return built.error;
       // Ücret: yalnız VARSAYILAN seçenek (`defaults.counter`), görüntüdeki ayarla.
       // İstemci başka bir şey söylerse (ayar değişmiş, eski ekran) satış başlamaz.
+      // Hiç söylemezse (ayarı bilmeyen ekran) yine varsayılan — çevrimiçiyle aynı
+      // kural (kullanıcı kararı 06.12.2026); bulut bunu `feeDefault`'tan bilir.
       let feeOptionId: string | null = null;
       if (op.packageFeeOptionId !== undefined) {
         const fallback = feeSettings ? defaultPackageFeeOption(feeSettings, 'counter') : null;
@@ -591,6 +601,12 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
           return reject('PRICE_MISMATCH', 'Paket ücreti güncellendi; ekranı yenileyin');
         }
         feeOptionId = fallback.id;
+      } else if (feeSettings) {
+        const fallback = defaultPackageFeeOption(feeSettings, 'counter');
+        if (fallback) {
+          feeOptionId = fallback.id;
+          feeDefault = true;
+        }
       }
       offlineNo = nextOfflineNo(data, now);
       // "Sonra gelsin" satırı PENDING kalır, fişi `FIRE` ile çıkar.
@@ -983,6 +999,7 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
     seq: data.seq,
     ...(offlineNo !== undefined ? { offlineNo } : {}),
     ...(feeSnapshotId !== undefined ? { feeSnapshotId } : {}),
+    ...(feeDefault ? { feeDefault: true as const } : {}),
   });
   remember(data, op.opId);
   pruneClosed(data, now);
@@ -1018,6 +1035,17 @@ export function billTicket(data: HubData, orderRef: string, waiterName: string, 
     })),
     totals,
   };
+}
+
+/**
+ * Otomatik hesap fişi basılsın mı — çevrimiçiyle aynı ayar (`Printer.autoPrintBill`,
+ * sunucuda `PrintingService.skipAutomaticBill`). Şubenin kasa yazıcılarının
+ * HEPSİNDE ayar kapalıysa kâğıt yok. Kasa yazıcısı hiç yoksa ayar da yok:
+ * eskisi gibi son çare yerel eşleşmeye basılır.
+ */
+export function autoBillAllowed(printers: readonly OfflinePrinterRoute[]): boolean {
+  const till = printers.filter((printer) => printer.stations.includes('CASHIER'));
+  return till.length === 0 || till.some((printer) => printer.autoPrintBill);
 }
 
 /** Bulutun cevabını uygula: aktarılan işlemler günlükten çıkar, reddedilenler ayrı listeye. */

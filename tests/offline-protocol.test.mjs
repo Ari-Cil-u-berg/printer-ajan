@@ -2,7 +2,18 @@ import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import test from 'node:test';
 
-import { grantSecret, opMac, openEnvelope, sealEnvelope, verifyGrant, verifyOpMac } from '../dist/main/offline/crypto.js';
+import {
+  grantSecret,
+  opMac,
+  openEnvelope,
+  pinKey,
+  pinVerifier,
+  sealEnvelope,
+  signGrant,
+  ticketKey,
+  verifyGrant,
+  verifyOpMac,
+} from '../dist/main/offline/crypto.js';
 import { offlineLines } from '../dist/main/offline/offline-lines.js';
 import { canonicalJson, OFFLINE_FEATURES, offlineOpFeatures, validateOfflineOp } from '../dist/main/offline/protocol.js';
 import { packageFeeTarget } from '../dist/main/offline/package-fee.js';
@@ -22,6 +33,16 @@ test('vektör: merkez anahtarı, izin doğrulama, izin sırrı, kararlı JSON, i
   assert.equal(canonicalJson(V.op), V.canonicalOp);
   assert.equal(opMac(grantSecret(key, V.claims.gid), V.op), V.mac);
   assert.equal(validateOfflineOp(V.op), null);
+});
+
+test('vektör: PIN girişi — bilet anahtarı, PIN anahtarı, doğrulayıcı; merkezin imzaladığı izin sunucununkiyle aynı bayt', () => {
+  assert.equal(ticketKey(key).toString('base64url'), V.ticketKey);
+  assert.equal(pinKey(key).toString('base64url'), V.pinKey);
+  assert.equal(pinVerifier(pinKey(key), V.tenantId, V.branchId, V.pin), V.pinVerifier);
+  // Sunucunun izniyle bayt bayt aynı (alan sırası vektördeki gibi).
+  assert.equal(signGrant(key, V.claims), V.token);
+  // Bilet anahtarıyla imzalı şey merkez anahtarıyla doğrulanmaz.
+  assert.equal(verifyGrant(key, signGrant(ticketKey(key), { ...V.claims, uid: '', perms: [] })), null);
 });
 
 test('vektör: zarf aynı baytlar ve geri açılıyor', () => {

@@ -17,6 +17,12 @@ export const OFFLINE_TEST_VECTORS = {
   branchId: 'branch-1',
   keyVersion: 3,
   hubKey: '_rRg97_I6dH5LcGmFJKagxVUnsviPAPEpC-Bp5myBDQ',
+  /** Kesintide PIN girişi (06.12.2026): bilet ve PIN doğrulayıcı anahtarları. */
+  ticketKey: 'jZF0HXY1r1zRa-BZKJgsSMvgfcIRIbA1SMU_EchIYtU',
+  pinKey: 'ENQq9Kb1buMBenQSIEoUZWXl92IBqtxKOx9k6YSm7go',
+  pin: '4826',
+  /** `pinVerifier(pinKey, tenantId, branchId, pin)` */
+  pinVerifier: '_VanRpUVdnyvp7nRhXMhir2AkOP7-klMOdJJfJr7wIY',
   claims: {
     v: 1,
     gid: '00112233445566778899aabbccddeeff',

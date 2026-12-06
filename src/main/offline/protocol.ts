@@ -19,6 +19,15 @@
  *   işlemİmzası    = b64url(HMAC-SHA256(izinSırrı, canonicalJson(op)))
  *   zarf           = AES-256-GCM(izinSırrı, nonce 12 bayt, AAD = "{METHOD} {path} {t}")
  *
+ * Kesintide PIN girişi (06.12.2026) — yalnız sunucu ve ajan hesaplar:
+ *
+ *   biletAnahtarı  = HMAC-SHA256(merkezAnahtarı, "device-ticket:v1")
+ *   bilet          = izin gibi, biletAnahtarı ile imzalı (uid "", perms []); sırrı
+ *                    HMAC-SHA256(biletAnahtarı, "grant-secret:" + gid). İzin
+ *                    yerine geçmez: merkez anahtarıyla doğrulanmaz.
+ *   pinAnahtarı    = HMAC-SHA256(merkezAnahtarı, "offline-pin:v1")
+ *   pinDoğrulayıcı = b64url(HMAC-SHA256(pinAnahtarı, "{tenantId}:{branchId}:{pin}"))
+ *
  * Sözleşmenin doğruluğu `offline.spec.ts`'teki sabit test vektörleriyle
  * kilitlidir; ajan ve mobil aynı vektörleri kendi testlerinde doğrular.
  *
@@ -36,6 +45,21 @@ export const OFFLINE_PROTOCOL_VERSION = 1;
 
 /** İzin ömrü — 24 saat. Kesinti uzun sürerse işlemin yapıldığı an `exp`'ten önce olmalı. */
 export const OFFLINE_GRANT_TTL_SECONDS = 24 * 60 * 60;
+/**
+ * Cihaz bileti (`OfflineGrantResponse.ticket`) süresi: oturumu kapalı cihaz
+ * kesintide merkeze yalnız PIN girişi için bununla konuşur (06.12.2026).
+ */
+export const OFFLINE_TICKET_TTL_SECONDS = 30 * 24 * 60 * 60;
+/**
+ * Kesintide PIN girişi: merkez bilet başına bu kadar hatalı denemeden sonra
+ * `OFFLINE_PIN_LOCK_SECONDS` kilitler; bütün biletlerde toplam
+ * `OFFLINE_PIN_GLOBAL_MAX` hata / `OFFLINE_PIN_GLOBAL_WINDOW_SECONDS` aşılırsa
+ * merkezin PIN girişi o süre kapanır (4 haneli PIN'i denemeyle bulmak günler sürsün).
+ */
+export const OFFLINE_PIN_MAX_FAILURES = 5;
+export const OFFLINE_PIN_LOCK_SECONDS = 5 * 60;
+export const OFFLINE_PIN_GLOBAL_MAX = 20;
+export const OFFLINE_PIN_GLOBAL_WINDOW_SECONDS = 10 * 60;
 /** Bir senkronizasyon partisi en fazla bu kadar işlem. */
 export const OFFLINE_SYNC_BATCH_MAX = 100;
 /** Bir `ADD_ITEMS` işleminde en fazla satır — çevrimiçi ucun sınırıyla aynı. */
@@ -126,6 +150,24 @@ export const OFFLINE_PERMISSIONS = [
 ] as const;
 export type OfflinePermission = (typeof OFFLINE_PERMISSIONS)[number];
 
+/**
+ * Kesintide PIN ile girişte ekran oturumuna giren, izinde OLMAYAN yetkiler:
+ * hangi ekran açılır (kasa / garson / salon) ve ekranı çizen okuma yetkileri.
+ * İşlem yetkisi değildir — işlemler izindeki `perms` ile, bulutta kişinin
+ * güncel yetkisiyle yeniden denetlenir.
+ */
+export const OFFLINE_SESSION_PERMISSIONS = [
+  'screen:kasa',
+  'screen:waiter',
+  'screen:salon',
+  'menu:read.floor',
+  'order:read.own',
+  'payment:read',
+  'branch:read',
+] as const;
+/** Kesintide açılabilen ekran yetkileri — biri yoksa PIN girişi listesine girmez. */
+export const OFFLINE_SURFACE_PERMISSIONS = ['screen:kasa', 'screen:waiter', 'screen:salon'] as const;
+
 /** İzin içeriği. İmzalı; `secret` ayrı gelir ve burada yoktur. */
 export interface OfflineGrantClaims {
   v: 1;
@@ -156,7 +198,53 @@ export interface OfflineGrantResponse {
   expiresAt: string;
   /** Şubenin merkezi; seçilmemişse ya da 24 saattir sesi çıkmadıysa `null`. */
   hub: OfflineHubAddress | null;
+  /**
+   * Cihaz bileti (06.12.2026): oturum kapansa da cihazda KALIR; kesintide
+   * merkeze yalnız `/v1/login` (PIN girişi) için bununla gidilir. Kişiye bağlı
+   * değil (`uid` boş, yetki yok), ayrı anahtarla imzalı — işlem imzalayamaz,
+   * görüntü okuyamaz. Eski sunucuda yok.
+   */
+  ticket?: OfflineTicket;
 }
+
+export interface OfflineTicket {
+  token: string;
+  /** base64url, 32 bayt — zarf anahtarı. */
+  secret: string;
+  expiresAt: string;
+}
+
+/**
+ * Görüntüdeki PIN girişi satırı (06.12.2026, kullanıcı kararı "Ajanla PIN
+ * girişi"). YALNIZ merkezde kalır (şifreli diskte); `/v1/state`'e girmez.
+ * Yalnız etkin, şubeye erişimi ve kesintide açılan bir ekranı olan, PIN'i
+ * şifreli kopyayla saklanan (`User.pinCipher`) personel.
+ */
+export interface OfflinePinLogin {
+  uid: string;
+  /** "Ayşe Y." — izindeki adla aynı. */
+  name: string;
+  /** İzne girecek işlem yetkileri. */
+  perms: OfflinePermission[];
+  /** Ekran ve okuma yetkileri (`OFFLINE_SESSION_PERMISSIONS` ile kesişim). */
+  screens: string[];
+  /** `b64url(HMAC-SHA256(pinKey, "{tid}:{bid}:{pin}"))`, `pinKey = HMAC(merkezAnahtarı, "offline-pin:v1")`. */
+  pin: string;
+}
+
+/** `/v1/login` gövdesi (bilet zarfıyla). */
+export interface OfflinePinLoginRequest {
+  pin: string;
+}
+
+/** `/v1/login` cevabı: merkezin imzaladığı izin + ekran oturumu. */
+export type OfflinePinLoginResult =
+  | {
+      ok: true;
+      grant: OfflineTicket;
+      user: { id: string; name: string; permissions: string[] };
+    }
+  | { ok?: undefined; error: 'pin' | 'locked' | 'unavailable' | 'invalid' | 'expired'; retryAfterSec?: number };
 
 export interface OfflineHubAddress {
   /** Ajanın bildirdiği özel (RFC 1918) IPv4 adresleri. */
@@ -230,6 +318,12 @@ export interface OfflineSnapshot {
    * da kimse yoksa alan yok.
    */
   ownerTabPeople?: { id: string; name: string }[];
+  /**
+   * Kesintide PIN girişi (`PIN_LOGIN`, 06.12.2026). YALNIZ merkezde: ajan bunu
+   * istemcilere vermez. Merkez anahtarına bağlı doğrulayıcı — anahtar sürümü
+   * değişince geçersiz. Yoksa (eski sunucu, PIN'li personel yok) PIN girişi yok.
+   */
+  pinLogins?: OfflinePinLogin[];
 }
 
 export interface OfflinePrinterRoute {
@@ -644,6 +738,14 @@ export interface SignedOfflineOp {
    * `isFeeSnapshotId` ile denetlenir.
    */
   feeSnapshotId?: string;
+  /**
+   * Ücretten söz etmeyen `OPEN_TAKEAWAY`'e merkez görüntünün VARSAYILAN ücretini
+   * koydu (kullanıcı kararı 06.12.2026: sessiz istemciye türün varsayılanı,
+   * çevrimiçiyle aynı). Damgayla birlikte gelir; bulut damganın görüntüsündeki
+   * varsayılanı yazar. Yoksa (eski merkez) bulut sessiz satışa ücret EKLEMEZ —
+   * müşteri ücretsiz ödedi. Merkezin ekidir, işlem imzasına girmez.
+   */
+  feeDefault?: true;
 }
 
 /** `SignedOfflineOp.feeSnapshotId` biçimi: görüntü kimliği (izin listesi). */
@@ -679,7 +781,19 @@ export interface OfflineHubPing {
   snapshotAt: string | null;
   /** v2: merkezin VE bulutun desteklediği yetenekler (kesişim). Yoksa yalnız v1. */
   features?: OfflineFeature[];
+  /** Ajanın kendi yetenekleri (bulutun kabulünden bağımsız). Yoksa eski ajan. */
+  hubCaps?: OfflineHubCap[];
 }
+
+/**
+ * Ajanın kendi yetenekleri (`OfflineHubPing.hubCaps`, 06.12.2026):
+ *   - `PIN_LOGIN`: `/v1/login` — oturumu kapalı cihaz kesintide PIN ile girer
+ *     (cihaz biletiyle; `OfflinePinLoginResult`).
+ *   - `AUTO_BILL`: `/v1/bill` `auto: true` alır; kapanışın kendiliğinden fişi kasa
+ *     yazıcısının "ödeme alınınca hesap fişi" ayarına uyar (`Printer.autoPrintBill`).
+ */
+export type OfflineHubCap = 'AUTO_BILL' | 'PIN_LOGIN';
+export const OFFLINE_HUB_CAPS: readonly OfflineHubCap[] = ['AUTO_BILL', 'PIN_LOGIN'];
 
 // ── Doğrulama ve kararlı JSON ────────────────────────────────────────────────
 

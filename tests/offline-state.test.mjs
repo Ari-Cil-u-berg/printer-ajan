@@ -6,6 +6,7 @@ import {
   acceptSnapshot,
   acknowledge,
   applyOp,
+  autoBillAllowed,
   billTicket,
   businessDay,
   clientView,
@@ -1284,12 +1285,27 @@ test('görüntü uyuşmazlığı: varsayılan olmayan seçenek, ayarsız görün
   assert.equal(apply(noFee, cashier2, op(cashier2, { kind: 'OPEN_TAKEAWAY', orderRef: plain, snapshotId: noFee.snapshot.snapshotId, items: [item(IDS.latte, 1, '100.00')] })).status, 'applied');
   assert.equal(orderOf(noFee, plain).packageFee, undefined);
   assert.equal(orderOf(noFee, plain).items.length, 1);
-  // İstemci ücret söylemedi (ücretsiz seçildi / eski ekran): ayar olsa da ücret yok, sonraki ekleme de eklemez.
+  assert.equal(noFee.log.at(-1).feeDefault, undefined, 'ayar yok: varsayılan da yok');
+  // İstemci ücret söylemedi (ayarı bilmeyen ekran): çevrimiçiyle aynı, türün
+  // varsayılanı (kullanıcı kararı 06.12.2026); bulut `feeDefault`'tan bilir.
+  const silent = local();
+  assert.equal(apply(data, cashier2, op(cashier2, { kind: 'OPEN_TAKEAWAY', orderRef: silent, snapshotId: data.snapshot.snapshotId, items: [item(IDS.latte, 1, '100.00')] })).status, 'applied');
+  assert.equal(orderOf(data, silent).packageFee.optionId, 'pkt');
+  assert.equal(feeOf(orderOf(data, silent)).qty, 1);
+  assert.equal(data.log.at(-1).feeDefault, true);
+  assert.equal(data.log.at(-1).feeSnapshotId, data.snapshot.snapshotId);
+  // Açıkça söyleyen istemcide işaret yok (bulut seçeneği işlemden okur).
+  const said = openFee(data, cashier2, [item(IDS.latte, 1, '100.00')]);
+  assert.equal(said.res.status, 'applied');
+  assert.equal(data.log.at(-1).feeDefault, undefined);
+  // Türün varsayılanı "yok": sessiz satış ücretsiz, işaret yok.
+  const noDefault = freshFee(null);
   const free = local();
-  assert.equal(apply(data, cashier2, op(cashier2, { kind: 'OPEN_TAKEAWAY', orderRef: free, snapshotId: data.snapshot.snapshotId, items: [item(IDS.latte, 1, '100.00')] })).status, 'applied');
-  assert.equal(addTo(data, cashier2, free, [item(IDS.tost, 1, '140.00')]).status, 'applied');
-  assert.equal(feeOf(orderOf(data, free)), undefined);
-  assert.equal(remainingKurus(orderOf(data, free)), 24000);
+  assert.equal(apply(noDefault, cashier2, op(cashier2, { kind: 'OPEN_TAKEAWAY', orderRef: free, snapshotId: noDefault.snapshot.snapshotId, items: [item(IDS.latte, 1, '100.00')] })).status, 'applied');
+  assert.equal(addTo(noDefault, cashier2, free, [item(IDS.tost, 1, '140.00')]).status, 'applied');
+  assert.equal(feeOf(orderOf(noDefault, free)), undefined);
+  assert.equal(remainingKurus(orderOf(noDefault, free)), 24000);
+  assert.equal(noDefault.log.find((row) => row.op.kind === 'OPEN_TAKEAWAY').feeDefault, undefined);
 });
 
 test('görüntüdeki ücretli bulut adisyonu: ücret satırı ürün sayılmaz (iptal/ikram reddi), ekleme ve iptalle kuralla yeniden hesaplanır', () => {
@@ -1360,4 +1376,15 @@ test('kalem saati: kesintide açılan ayakta satışta ürün ve paket ücreti s
   assert.ok(feeOf(order));
   assert.ok(order.items.length >= 2);
   assert.ok(order.items.every((row) => row.at === open.at));
+});
+
+test('otomatik hesap fişi kararı: kasa yazıcılarının hepsinde ayar kapalıysa basılmaz; kasa yazıcısı yoksa basılır', () => {
+  const till = (autoPrintBill) => ({ deviceId: 'k', name: 'Kasa', stations: ['CASHIER'], prepStationIds: [], hasCashDrawer: true, autoPrintBill });
+  const bar = { deviceId: 'b', name: 'Bar', stations: ['BAR'], prepStationIds: [], hasCashDrawer: false, autoPrintBill: true };
+  assert.equal(autoBillAllowed([till(true)]), true);
+  assert.equal(autoBillAllowed([till(false)]), false);
+  assert.equal(autoBillAllowed([till(false), { ...till(true), deviceId: 'k2' }]), true, 'biri açıksa basılır');
+  assert.equal(autoBillAllowed([till(false), bar]), false, 'kasa dışı yazıcının ayarı sayılmaz');
+  assert.equal(autoBillAllowed([bar]), true, 'kasa yazıcısı yok: eski davranış (son çare)');
+  assert.equal(autoBillAllowed([]), true);
 });

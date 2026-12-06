@@ -18,9 +18,11 @@ import {
   local,
   MANAGER_PERMS,
   ORDER_OPS_PERMS,
+  pinLogin,
   sign,
   snapshot,
   snapshotV2,
+  ticket,
   WAITER_PERMS,
 } from './fixtures/offline.mjs';
 
@@ -229,6 +231,10 @@ test('yerel merkez: güvenlik, kesinti, fiş, yoklama, yeniden başlatma, aktar�
     assert.equal(bill.route, 'dev-kasa');
     assert.equal(bill.content.kind, 'BILL');
     assert.equal(bill.content.totals.at(-1).value, '450,00 TL');
+    // Kapanışın kendiliğinden fişi: kasa yazıcısında ayar açık → basılır.
+    const auto = await call(port, cashier, '/v1/bill', { orderRef, auto: true });
+    assert.equal(auto.body.ok, true);
+    assert.deepEqual(jobs.slice(before + 1).map((j) => [j.route, j.content.kind]), [['dev-kasa', 'BILL']]);
   });
 
   await t.test('S14: ajan kesinti ortasında yeniden başlar → günlük şifreli diskte, kayıp yok', async () => {
@@ -473,4 +479,138 @@ test('v2 merkez: fiş kuyruğu yazamazsa işlem yine "uygulandı" döner, diske 
   // Aynı işlem tekrar gelirse "tekrar" — bir daha uygulanmaz.
   res = await call(port, boss, '/v1/ops', { ops: [add] });
   assert.deepEqual(res.body.results.map((r) => r.status), ['duplicate']);
+});
+
+test('otomatik hesap fişi: kasa yazıcısında "ödeme alınınca hesap fişi" kapalıysa basılmaz, FİŞ düğmesi yine basar', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-bill-'));
+  const noAutoBill = () => {
+    const s = snapshot();
+    s.printers = s.printers.map((row) => (row.deviceId === 'dev-kasa' ? { ...row, autoPrintBill: false } : row));
+    return s;
+  };
+  const cloud = fakeCloud(noAutoBill);
+  const jobs = [];
+  const hub = makeHub(cloud, dir, jobs);
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub');
+  const port = hub.port();
+  const cashier = grant(IDS.cashier, 'Ayşe K.', CASHIER_PERMS);
+
+  const ping = await raw(port, { method: 'GET', path: '/v1/ping' });
+  assert.ok(ping.json.hubCaps.includes('AUTO_BILL'), 'istemci ajanın ayara uyduğunu ping\'ten bilir');
+
+  cloud.down = true;
+  hub.setCloudConnected(false);
+  await waitFor(async () => (await raw(port, { method: 'GET', path: '/v1/ping' })).json.mode === 'offline');
+
+  const orderRef = local();
+  const res = await call(port, cashier, '/v1/ops', {
+    ops: [sign(cashier, { ...base(IDS.cashier), kind: 'OPEN_TAKEAWAY', orderRef, items: [{ itemRef: local(), productId: IDS.latte, qty: 1, unitPrice: '100.00' }] })],
+  });
+  assert.equal(res.body.results[0].status, 'applied');
+
+  const before = jobs.length;
+  const auto = await call(port, cashier, '/v1/bill', { orderRef, auto: true });
+  assert.equal(auto.body.ok, true);
+  assert.deepEqual(jobs.slice(before), [], 'ayar kapalı: kapanışta fiş yok');
+  assert.equal(hub.status().unprintable, 0, 'ayarla kapatılan fiş "yazıcı yok" sayılmaz');
+
+  const manual = await call(port, cashier, '/v1/bill', { orderRef });
+  assert.equal(manual.body.ok, true);
+  assert.deepEqual(jobs.slice(before).map((j) => [j.route, j.content.kind]), [['dev-kasa', 'BILL']]);
+});
+
+test('kesintide PIN girişi: bilet yalnız /v1/login; doğru PIN merkezin imzaladığı izni verir; yanlış PIN kilitler; liste istemciye gitmez', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-pin-'));
+  const row = pinLogin(IDS.cashier, 'Ayşe K.', '4826', CASHIER_PERMS, ['screen:kasa', 'menu:read.floor']);
+  const cloud = fakeCloud(() => ({ ...snapshot(), pinLogins: [row] }));
+  const jobs = [];
+  const hub = makeHub(cloud, dir, jobs);
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub');
+  const port = hub.port();
+  const device = ticket();
+
+  const ping = await raw(port, { method: 'GET', path: '/v1/ping' });
+  assert.ok(ping.json.hubCaps.includes('PIN_LOGIN'));
+  // Bilet izin değil: görüntü okuyamaz, işlem yazamaz. İzin de PIN ucuna giremez.
+  assert.equal((await call(port, device, '/v1/state', {})).status, 401);
+  assert.equal((await call(port, device, '/v1/ops', { ops: [] })).status, 401);
+  assert.equal((await call(port, grant(IDS.cashier, 'Ayşe K.', CASHIER_PERMS), '/v1/login', { pin: '4826' })).status, 401);
+  assert.equal((await call(port, ticket({ bid: 'b2' }), '/v1/login', { pin: '4826' })).status, 401, 'başka şubenin bileti');
+  assert.equal((await call(port, device, '/v1/login', { pin: '12' })).body.error, 'invalid');
+
+  const ok = await call(port, device, '/v1/login', { pin: '4826' });
+  assert.equal(ok.body.ok, true);
+  assert.deepEqual(ok.body.user, { id: IDS.cashier, name: 'Ayşe K.', permissions: [...CASHIER_PERMS, 'screen:kasa', 'menu:read.floor'] });
+  const claims = JSON.parse(Buffer.from(ok.body.grant.token.split('.')[0], 'base64url').toString('utf8'));
+  assert.equal(claims.uid, IDS.cashier);
+  assert.deepEqual(claims.perms, CASHIER_PERMS);
+  assert.equal(claims.exp - claims.iat, 24 * 60 * 60);
+  const minted = { token: ok.body.grant.token, secret: Buffer.from(ok.body.grant.secret, 'base64url'), claims };
+
+  // Merkezin imzaladığı izinle görüntü okunur — PIN listesi istemciye GİTMEZ.
+  const state = await call(port, minted, '/v1/state', {});
+  assert.equal(state.status, 200);
+  assert.equal(state.body.static.pinLogins, undefined);
+  assert.equal(JSON.stringify(state.body).includes(row.pin), false);
+  // Kesintide işlem yazar (bulut aktarımda kişiyi yine denetler).
+  cloud.down = true;
+  hub.setCloudConnected(false);
+  await waitFor(async () => (await raw(port, { method: 'GET', path: '/v1/ping' })).json.mode === 'offline');
+  const opened = await call(port, minted, '/v1/ops', {
+    ops: [sign(minted, { ...base(IDS.cashier), kind: 'OPEN_TABLE', orderRef: local(), tableId: IDS.t1 })],
+  });
+  assert.equal(opened.body.results[0].status, 'applied');
+
+  // Yanlış PIN: 4 hata "pin", 5.'si kilitler; kilitliyken doğru PIN de girmez.
+  for (let i = 0; i < 4; i += 1) assert.equal((await call(port, device, '/v1/login', { pin: '0000' })).body.error, 'pin');
+  const locked = await call(port, device, '/v1/login', { pin: '0000' });
+  assert.equal(locked.body.error, 'locked');
+  assert.equal(locked.body.retryAfterSec, 300);
+  assert.equal((await call(port, device, '/v1/login', { pin: '4826' })).body.error, 'locked');
+  // Başka cihazın bileti etkilenmez...
+  assert.equal((await call(port, ticket(), '/v1/login', { pin: '4826' })).body.ok, true);
+  // ...ama merkez genelinde 20 hata PIN girişini 10 dk kapatır (bilet değiştirerek deneme).
+  for (let i = 0; i < 15; i += 1) await call(port, ticket(), '/v1/login', { pin: '0000' });
+  const paused = await call(port, ticket(), '/v1/login', { pin: '4826' });
+  assert.equal(paused.body.error, 'locked');
+  assert.ok(paused.body.retryAfterSec > 500);
+});
+
+test('kesintide PIN girişi: görüntüde liste yoksa (eski sunucu) "unavailable"', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-pin0-'));
+  const cloud = fakeCloud();
+  const hub = makeHub(cloud, dir, []);
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub');
+  assert.equal((await call(hub.port(), ticket(), '/v1/login', { pin: '4826' })).body.error, 'unavailable');
+});
+
+test('kesintide PIN girişi: 24 saat kuralı uzamaz — izin buluta son ulaşılan andan en çok 24 saat; sonrası "expired"', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-pin24-'));
+  const cloud = fakeCloud(() => ({ ...snapshot(), pinLogins: [pinLogin(IDS.cashier, 'Ayşe K.', '4826', CASHIER_PERMS, ['screen:kasa'])] }));
+  const hub = makeHub(cloud, dir, []);
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub');
+  const port = hub.port();
+  cloud.down = true;
+  hub.setCloudConnected(false);
+  await waitFor(async () => (await raw(port, { method: 'GET', path: '/v1/ping' })).json.mode === 'offline');
+
+  // Bulut 23 saattir yok: izin yalnız kalan 1 saat için.
+  hub['data'].snapshotAt = new Date(Date.now() - 23 * 3600_000).toISOString();
+  const ok = await call(port, ticket(), '/v1/login', { pin: '4826' });
+  assert.equal(ok.body.ok, true);
+  const claims = JSON.parse(Buffer.from(ok.body.grant.token.split('.')[0], 'base64url').toString('utf8'));
+  assert.ok(claims.exp - claims.iat <= 3600 && claims.exp - claims.iat > 3500, `süre ${claims.exp - claims.iat}`);
+
+  // 25 saat: PIN denenmeden "expired" (hata sayacı işlemez).
+  hub['data'].snapshotAt = new Date(Date.now() - 25 * 3600_000).toISOString();
+  assert.equal((await call(port, ticket(), '/v1/login', { pin: '4826' })).body.error, 'expired');
+  assert.equal((await call(port, ticket(), '/v1/login', { pin: '0000' })).body.error, 'expired');
 });

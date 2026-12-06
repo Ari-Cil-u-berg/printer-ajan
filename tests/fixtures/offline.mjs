@@ -41,6 +41,18 @@ export function grant(userId, name, perms, { key = HUB_KEY, bid = 'b1', exp } = 
   return { token, secret, claims };
 }
 
+/** Cihaz bileti (PIN girişi): kişi yok, yetki yok, bilet anahtarıyla imzalı. */
+export const TICKET_KEY = createHmac('sha256', HUB_KEY).update('device-ticket:v1').digest();
+export function ticket({ key = TICKET_KEY, bid = 'b1', exp } = {}) {
+  return grant('', '', [], { key, bid, exp });
+}
+
+/** Görüntüdeki PIN girişi satırı — sunucunun `pinVerifier`'ıyla aynı tarif. */
+export function pinLogin(uid, name, pin, perms, screens = ['screen:kasa']) {
+  const pinKey = createHmac('sha256', HUB_KEY).update('offline-pin:v1').digest();
+  return { uid, name, perms, screens, pin: createHmac('sha256', pinKey).update(`t1:b1:${pin}`).digest('base64url') };
+}
+
 export const WAITER_PERMS = ['order:read', 'order:create'];
 export const CASHIER_PERMS = ['order:read', 'order:create', 'order:update', 'order:cancel', 'order:comp', 'payment:collect'];
 export const MANAGER_PERMS = [...CASHIER_PERMS, 'item-void:approve'];

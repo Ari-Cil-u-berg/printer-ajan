@@ -1,7 +1,7 @@
 import http from 'node:http';
 
 import { log } from '../logger';
-import { grantSecret, isEnvelope, openEnvelope, sealEnvelope, verifyGrant } from './crypto';
+import { grantSecret, isEnvelope, openEnvelope, sealEnvelope, ticketKey, verifyGrant } from './crypto';
 import {
   OFFLINE_CLOCK_SKEW_MS,
   OFFLINE_ENVELOPE_MAX_BYTES,
@@ -29,7 +29,7 @@ import {
  *   - Hata cevabı ayrıntı vermez (yalnızca makine kodu).
  */
 
-export const HUB_ROUTES = ['/v1/state', '/v1/ops', '/v1/poll', '/v1/bill'] as const;
+export const HUB_ROUTES = ['/v1/state', '/v1/ops', '/v1/poll', '/v1/bill', '/v1/login'] as const;
 export type HubRoute = (typeof HUB_ROUTES)[number];
 
 export interface HubServerDeps {
@@ -150,14 +150,19 @@ export class HubServer {
     }
     if (!isEnvelope(envelope)) return send(res, 400, { error: 'envelope' });
 
-    const claims = verifyGrant(hub.key, envelope.g);
+    // PIN girişi (`/v1/login`) CİHAZ BİLETİYLE: bilet ayrı anahtarla imzalı —
+    // izin bu uca, bilet öbür uçlara giremez (görüntü okuyamaz, işlem yazamaz).
+    const login = route === '/v1/login';
+    const signer = login ? ticketKey(hub.key) : hub.key;
+    const claims = verifyGrant(signer, envelope.g);
     if (!claims || claims.bid !== hub.branchId) return send(res, 401, { error: 'grant' });
+    if (login && (claims.uid !== '' || claims.perms.length > 0)) return send(res, 401, { error: 'grant' });
     const now = this.now();
     if (claims.exp * 1000 < now) return send(res, 401, { error: 'grant-expired' });
     if (Math.abs(now - envelope.t) > OFFLINE_CLOCK_SKEW_MS) return send(res, 401, { error: 'clock' });
     if (!this.freshNonce(`${claims.gid}:${envelope.n}`, now)) return send(res, 409, { error: 'replay' });
 
-    const secret = grantSecret(hub.key, claims.gid);
+    const secret = grantSecret(signer, claims.gid);
     const body = openEnvelope(secret, envelope, 'POST', route);
     if (body === null) return send(res, 400, { error: 'decrypt' });
 
