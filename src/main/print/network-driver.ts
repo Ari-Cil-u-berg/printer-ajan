@@ -15,6 +15,20 @@ const TIMINGS: NetworkPrintTimings = {
 };
 
 /**
+ * Yazıcıya HİÇ bağlanılamadı (bağlantı kurulmadan hata ya da zaman aşımı).
+ *
+ * Ayrım önemli: bu hata fişin tek bayt bile yazılmadığını garanti eder, bu yüzden
+ * yazıcıyı yeni IP'sinde aramak ve yeniden denemek güvenlidir. Bağlandıktan
+ * sonraki hatada bayt gitmiş olabilir — yeniden denemek fişi iki kez basar.
+ */
+export class PrinterUnreachableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PrinterUnreachableError';
+  }
+}
+
+/**
  * Raw TCP:9100 (JetDirect). No driver, no native code — open socket, write ESC/POS bytes.
  * Resolves once the bytes are flushed and the socket closes cleanly.
  *
@@ -39,6 +53,10 @@ export function printOverNetwork(
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
     let settled = false;
+    let connected = false;
+    // Bağlantı kurulmadan önceki hata "ulaşılamadı"dır; sonrası düz Error.
+    const fail = (message: string) =>
+      done(connected ? new Error(message) : new PrinterUnreachableError(message));
 
     const done = (err?: Error) => {
       if (settled) return;
@@ -48,10 +66,11 @@ export function printOverNetwork(
     };
 
     socket.setTimeout(timings.connectTimeoutMs);
-    socket.once('timeout', () => done(new Error(`Yazıcı yanıt vermiyor (${host}:${port})`)));
-    socket.once('error', (err) => done(new Error(`Yazıcıya bağlanılamadı (${host}:${port}): ${err.message}`)));
+    socket.once('timeout', () => fail(`Yazıcı yanıt vermiyor (${host}:${port})`));
+    socket.once('error', (err) => fail(`Yazıcıya bağlanılamadı (${host}:${port}): ${err.message}`));
 
     socket.connect(port, host, () => {
+      connected = true;
       socket.setTimeout(timings.writeTimeoutMs);
       socket.write(data, (err) => {
         if (err) return done(err);

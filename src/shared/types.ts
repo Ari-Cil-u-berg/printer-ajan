@@ -120,7 +120,17 @@ export function isTextTableSetting(value: unknown): value is string {
 }
 
 export type PrinterTarget =
-  | { kind: 'network'; host: string; port: number }
+  | {
+      kind: 'network';
+      host: string;
+      port: number;
+      /**
+       * Yazıcının MAC adresi (`aa:bb:cc:dd:ee:ff`, küçük harf). Ajan kendisi öğrenir
+       * (ARP); modem yeniden başlayıp IP değişince yazıcıyı bununla yeniden bulur.
+       * Elle girilmez; host/port elle değişince silinir.
+       */
+      mac?: string;
+    }
   | { kind: 'spooler'; printerName: string };
 
 export interface PrinterConfig {
@@ -325,6 +335,15 @@ export interface PairResponse {
  * pairing has its own token, its own socket and its own local printer, and two
  * printers on the same station (sıcak / soğuk mutfak) stay distinct.
  */
+export interface AddressReport {
+  host: string;
+  port: number;
+  mac: string;
+  /** Eski adres. */
+  from: string;
+  at: string;
+}
+
 export interface PrinterPairing {
   deviceId: string;
   /** "Mutfak Yazıcı" — the name on the panel, so the operator can match them. */
@@ -337,6 +356,13 @@ export interface PrinterPairing {
   pairedAt: string;
   /** The printer on THIS computer that this record prints to. */
   local?: PrinterConfig;
+  /** Yazıcı IP'si kendiliğinden güncellendiyse son değişiklik (pencerede gösterilir). */
+  relocation?: { from: string; to: string; at: string };
+  /**
+   * Buluta bildirilemeyen son adres değişikliği. Yalnız SONUNCUSU tutulur; bir sonraki
+   * başarılı bağlantıda yeniden denenir, 2xx ya da kalıcı red (400/401/403/404) ile silinir.
+   */
+  addressReport?: AddressReport;
   /**
    * Migrated from a ≤0.3.21 single pairing. It keeps routing by station
    * through `AgentConfig.printers`, exactly as it did before the upgrade — a

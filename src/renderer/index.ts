@@ -11,7 +11,7 @@ type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 interface LogEntry { id: number; at: string; level: LogLevel; message: string }
 
-interface PrinterTargetNet { kind: 'network'; host: string; port: number }
+interface PrinterTargetNet { kind: 'network'; host: string; port: number; mac?: string }
 interface PrinterTargetSpool { kind: 'spooler'; printerName: string }
 interface PrinterConfig {
   target: PrinterTargetNet | PrinterTargetSpool;
@@ -75,6 +75,7 @@ interface PairingView {
   pairedAt: string;
   local?: PrinterConfig;
   legacyStationMap?: boolean;
+  relocation?: { from: string; to: string; at: string };
   connection: ConnState;
   health?: { ok: boolean; checkedAt: string; error?: string };
 }
@@ -852,6 +853,14 @@ function renderPairings(s: StatusSnapshot): void {
   $('pairingsEmpty').classList.toggle('hidden', s.pairings.length > 0);
 }
 
+/** Yazıcı IP'si kendiliğinden güncellendiyse tek satır. */
+function relocationNote(p: PairingView): string | undefined {
+  const r = p.relocation;
+  if (!r) return undefined;
+  const time = new Date(r.at).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return `Adres kendiliğinden güncellendi: ${r.from} → ${r.to} (${time})`;
+}
+
 function pairingCard(p: PairingView): HTMLElement {
   const stations = p.stations.map((st) => STATION_LABEL[st]).join(' · ');
   const [connText, connCls] = STATE_TEXT[p.connection];
@@ -859,6 +868,7 @@ function pairingCard(p: PairingView): HTMLElement {
     title: p.printerName,
     subtitle: `${stations || 'İstasyon yok'} · Sunucu: ${connText}`,
     subtitleTone: connCls,
+    note: relocationNote(p),
     printer: p.local,
     health: p.health,
     onSave: (cfg) => bridge.setPairingPrinter(p.deviceId, cfg),
@@ -886,6 +896,7 @@ function renderStations(s: StatusSnapshot): void {
     host.appendChild(
       printerCard({
         title: `${STATION_LABEL[station]} yazıcısı`,
+        note: (() => { const t = s.printers[station]?.target; return t?.kind === 'network' && t.host === legacy.relocation?.to ? relocationNote(legacy) : undefined; })(),
         printer: s.printers[station],
         health: s.printerHealth[station],
         onSave: (cfg) => bridge.setPrinter(station, cfg),
@@ -901,6 +912,8 @@ interface PrinterCardOptions {
   title: string;
   subtitle?: string;
   subtitleTone?: string;
+  /** Altyazının altında küçük bilgi satırı (ör. adres kendiliğinden güncellendi). */
+  note?: string;
   printer: PrinterConfig | undefined;
   health: { ok: boolean; error?: string } | undefined;
   onSave(cfg: PrinterConfig): Promise<Result<StatusSnapshot>>;
@@ -945,6 +958,12 @@ function printerCard(o: PrinterCardOptions): HTMLElement {
     sub.className = `help${o.subtitleTone ? ` ${o.subtitleTone}` : ''}`;
     sub.textContent = o.subtitle;
     card.appendChild(sub);
+  }
+  if (o.note) {
+    const note = document.createElement('p');
+    note.className = 'help';
+    note.textContent = o.note;
+    card.appendChild(note);
   }
 
   const grid = document.createElement('div');
