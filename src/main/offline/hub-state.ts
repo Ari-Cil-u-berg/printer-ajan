@@ -414,6 +414,12 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
     if (lines.some((line) => itemIdTaken(line.id))) {
       return { error: reject('INVALID', 'Satır kimliği zaten kullanılmış'), code: 'INVALID' } as const;
     }
+    // Set menünün `itemRef`'i yemeklerin ortak `setMenuId`'si: daha önce kullanılmış
+    // bir menü kimliği kabul edilmez — yoksa bir yemeğin iptali öbür menüyü de iptal eder.
+    const menuIds = new Set(lines.flatMap((line) => (line.setMenuId ? [line.setMenuId] : [])));
+    if (menuIds.size > 0 && data.orders.some((order) => order.items.some((item) => typeof item.setMenuId === 'string' && menuIds.has(item.setMenuId)))) {
+      return { error: reject('INVALID', 'Set menü kimliği zaten kullanılmış'), code: 'INVALID' } as const;
+    }
     return { lines } as const;
   };
 
@@ -482,6 +488,13 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
     if (!table) return reject('TABLE_NOT_FOUND', 'Hedef masa bulunamadı', source.id);
     if (openAt(tableId)?.ownerTab || table.ownerTab) {
       return reject('OWNER_TAB', 'Patron hesabına adisyon taşınamaz — ürünleri tek tek patron hesabına alın', source.id);
+    }
+    // Kaporalı adisyon dolu masaya BİRLEŞTİRİLMEZ: kaynak kapanır, kapora onda
+    // kalır ve hedef bedelsiz kapanabilir (`SETTLE_ZERO` yalnız kendi kaporasına
+    // bakar). Kaporayı bulut düşer; internet gelince birleştirilir. Boş masaya
+    // taşıma serbest — kapora adisyonla gider.
+    if (openAt(tableId) && source.pendingDeposit !== undefined && toKurus(source.pendingDeposit) > 0) {
+      return reject('DEPOSIT', 'Bu adisyonda kapora var — dolu masaya internet gelince birleştirin', source.id);
     }
     return null;
   };

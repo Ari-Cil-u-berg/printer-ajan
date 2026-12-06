@@ -490,8 +490,22 @@ export class OfflineHub extends EventEmitter {
           const outcome = { kind: op.kind, status: result.status, prints: result.prints.length, ...(result.code ? { code: result.code } : {}) };
           if (result.status === 'applied') log.debug('offline op', outcome);
           else log.info('offline op', outcome);
-          for (const ticket of result.prints) this.print(ticket);
+          // Sonuç fişten ÖNCE: durum zaten değişti, fiş kuyruğu yazamasa da işlem
+          // "uygulandı" döner ve diske yazılır (aşağıda `finally`). Bir fişin
+          // hatası öbür fişleri de durdurmaz.
           results.push({ ...result, opId, prints: [] });
+          for (const ticket of result.prints) {
+            try {
+              this.print(ticket);
+            } catch (error) {
+              this.unprintable += 1;
+              log.warn('offline ticket not queued', {
+                station: ticket.station,
+                kind: ticket.kind,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
         } catch (error) {
           // Tek bozuk kayıt partiyi yarıda bırakmaz: önceki işlemler uygulandı,
           // fişleri basıldı — onlar diske yazılmadan cevap dönmemeli.

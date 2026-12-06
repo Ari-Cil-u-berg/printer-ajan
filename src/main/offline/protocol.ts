@@ -433,8 +433,12 @@ export interface OfflineOpItem {
    * `itemRef`'ini taşır; menünün `itemRef`'i yemeklerin ortak `setMenuId`'si.
    */
   setMenu?: { groupIndex: number; productId: string; itemRef: string }[];
-  /** v2 `ORDER_OPS`: "sonra gelsin" — satır `FIRE` ile mutfağa gider. */
-  hold?: boolean;
+  /**
+   * v2 `ORDER_OPS`: "sonra gelsin" — satır `FIRE` ile mutfağa gider. Yalnız
+   * `true` gönderilir; hemen giden satırda alan hiç yazılmaz (doğrulayıcı
+   * `false`u reddeder, eski merkez alanı tanımaz).
+   */
+  hold?: true;
 }
 
 export interface OpAddItems extends OpBase {
@@ -727,7 +731,17 @@ export function validateOfflineOp(raw: unknown): string | null {
         }
         if (op.snapshotId === undefined) return 'Paket ücreti için snapshotId gerekir';
       }
-      return validateItems(op.items);
+      {
+        const itemsError = validateItems(op.items);
+        if (itemsError) return itemsError;
+        // Seçimli satırın fiyatı görüntüye bağlı (porsiyon, ek seçenek, set
+        // menü): bulut aynı görüntüyle doğrulasın — `ADD_ITEMS` gibi.
+        const choices = (op.items as OfflineOpItem[]).some(
+          (item) => item.portion !== undefined || item.options !== undefined || item.setMenu !== undefined,
+        );
+        if (choices && op.snapshotId === undefined) return 'Seçimli ürün için snapshotId gerekir';
+        return null;
+      }
     case 'ADD_ITEMS':
       if (typeof op.sent !== 'boolean') return 'sent mantıksal olmalı';
       if (typeof op.snapshotId !== 'string' || op.snapshotId.length < 8 || op.snapshotId.length > 64) return 'snapshotId geçersiz';

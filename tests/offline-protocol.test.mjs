@@ -92,13 +92,18 @@ test('v2 sözleşme: yeni işlemler doğrulanır, yinelenen satır kimliği redd
   assert.equal(validateOfflineOp(takeaway), null);
   assert.equal(validateOfflineOp({ ...takeaway, snapshotId: 'snap-0001' }), null);
   assert.notEqual(validateOfflineOp({ ...takeaway, snapshotId: 's' }), null);
-  assert.notEqual(
-    validateOfflineOp({ ...opBase, kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: 's', items: [
-      { itemRef, productId: product, qty: 1, unitPrice: '1.00' },
-      { itemRef, productId: product, qty: 1, unitPrice: '1.00' },
-    ] }),
-    null,
-  );
+  // Aynı işlemde iki satır aynı kimliği taşıyamaz (görüntü kimliği geçerli —
+  // ret kimlik yüzünden; farklı kimlikle aynı işlem geçer).
+  const twoLines = (second) => ({ ...opBase, kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: 'snap-0001', items: [
+    { itemRef, productId: product, qty: 1, unitPrice: '1.00' },
+    { itemRef: second, productId: product, qty: 1, unitPrice: '1.00' },
+  ] });
+  assert.match(validateOfflineOp(twoLines(itemRef)) ?? '', /iki kez/);
+  assert.equal(validateOfflineOp(twoLines(ref())), null);
+  // Seçimli ayakta satış görüntü kimliği ister (fiyat görüntüye bağlı); seçimsiz istemez.
+  const choiceTakeaway = { ...takeaway, items: [{ itemRef, productId: product, qty: 1, unitPrice: '1.00', portion: 'HALF' }] };
+  assert.match(validateOfflineOp(choiceTakeaway) ?? '', /snapshotId/);
+  assert.equal(validateOfflineOp({ ...choiceTakeaway, snapshotId: 'snap-0001' }), null);
   const v1Add = { ...opBase, kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: 's', items: [{ itemRef, productId: product, qty: 1, unitPrice: '1.00' }] };
   assert.deepEqual(offlineOpFeatures(v1Add), []);
   assert.deepEqual(offlineOpFeatures({ ...v1Add, items: [{ ...v1Add.items[0], portion: 'HALF', hold: true }] }).sort(), ['CHOICES', 'ORDER_OPS']);

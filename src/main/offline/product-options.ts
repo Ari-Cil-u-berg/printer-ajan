@@ -129,7 +129,12 @@ export function parseOptionList(raw: unknown): ProductOption[] {
   return out;
 }
 
-/** Grubun seçim sınırları temiz mi (0 ≤ en az ≤ en çok ≤ seçenek sayısı, en çok ≥ 1). */
+/**
+ * Grubun seçim sınırları temiz mi: 0 ≤ en az ≤ en çok, en çok ≥ 1, en az ≤ seçenek
+ * sayısı, en çok ≤ `OPTIONS_PER_GROUP_MAX`. En çok, seçenek sayısını AŞABİLİR
+ * (ör. "en çok 3", 2 seçenek) — fazlası seçilemez, zararsız; menü ayarlarında
+ * bugün kayıtlı gruplar böyle olabilir.
+ */
 export function validSelectRange(minSelect: number, maxSelect: number, optionCount: number): boolean {
   return (
     Number.isInteger(minSelect) &&

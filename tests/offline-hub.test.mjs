@@ -59,12 +59,12 @@ function fakeCloud(makeSnapshot = snapshot) {
   return cloud;
 }
 
-function makeHub(cloud, dir, jobs) {
+function makeHub(cloud, dir, jobs, enqueue = (job) => jobs.push(job)) {
   return new OfflineHub({
     apiBaseUrl: () => 'https://api.test',
     pairings: () => PAIRINGS,
     token: (deviceId) => `tok-${deviceId}`,
-    enqueue: (job) => jobs.push(job),
+    enqueue,
     posOrigin: async () => POS,
     dataDir: dir,
     cipher: fakeCipher,
@@ -422,4 +422,55 @@ test('v2 merkez: bozuk kayıt partiyi yarıda bırakmaz; ayarı kapalı başka b
   assert.deepEqual(res.body.results.map((r) => r.status), ['applied', 'applied']);
   assert.deepEqual(jobs.slice(before), [], 'TAŞINDI ve tek ürün iptal fişi basılmaz');
   assert.equal(hub.status().unprintable, 0);
+});
+
+test('v2 merkez: fiş kuyruğu yazamazsa işlem yine "uygulandı" döner, diske yazılır, öbür fişler basılır', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-v2q-'));
+  const cloud = fakeCloud(snapshotV2);
+  const jobs = [];
+  let failNext = 0;
+  const hub = makeHub(cloud, dir, jobs, (job) => {
+    if (failNext > 0) {
+      failNext -= 1;
+      throw new Error('ENOSPC: kuyruk dosyası yazılamadı');
+    }
+    jobs.push(job);
+  });
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub');
+  const port = hub.port();
+  const boss = grant(IDS.manager, 'Mehmet D.', [...MANAGER_PERMS, ...ORDER_OPS_PERMS]);
+
+  cloud.down = true;
+  hub.setCloudConnected(false);
+  await waitFor(async () => (await raw(port, { method: 'GET', path: '/v1/ping' })).json.mode === 'offline');
+
+  const orderRef = local();
+  let res = await call(port, boss, '/v1/ops', { ops: [sign(boss, { ...base(IDS.manager), kind: 'OPEN_TABLE', orderRef, tableId: IDS.t1 })] });
+  assert.deepEqual(res.body.results.map((r) => r.status), ['applied']);
+
+  // Tek işlemlik parti: bar fişi kuyruğa yazılamaz, mutfak fişi yine yazılır.
+  failNext = 1;
+  const add = sign(boss, {
+    ...base(IDS.manager),
+    kind: 'ADD_ITEMS',
+    orderRef,
+    sent: true,
+    snapshotId: 'snap-v2-0001',
+    items: [
+      { itemRef: local(), productId: IDS.latte, qty: 1, unitPrice: '100.00' },
+      { itemRef: local(), productId: IDS.tost, qty: 1, unitPrice: '150.00' },
+    ],
+  });
+  res = await call(port, boss, '/v1/ops', { ops: [add] });
+  assert.deepEqual(res.body.results.map((r) => [r.status, r.code ?? null]), [['applied', null]]);
+  assert.equal(jobs.length, 1, 'hatalı fişten sonraki fiş de kuyruğa girdi');
+  assert.equal(hub.status().unprintable, 1);
+  // Cevaptan önce diske yazıldı: günlükte işlem var.
+  const disk = JSON.parse(fakeCipher.decrypt(fs.readFileSync(path.join(dir, 'offline-hub.bin'))));
+  assert.ok(disk.log.some((row) => row.op.opId === add.op.opId), 'uygulanan işlem diskte');
+  // Aynı işlem tekrar gelirse "tekrar" — bir daha uygulanmaz.
+  res = await call(port, boss, '/v1/ops', { ops: [add] });
+  assert.deepEqual(res.body.results.map((r) => r.status), ['duplicate']);
 });

@@ -253,7 +253,7 @@ test('v2 yetenek kapısı: eski görüntüde (features yok) v2 işlemleri ve se�
     { kind: 'SETTLE_ZERO', orderRef },
     { kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: data.snapshot.snapshotId, items: [{ ...item(IDS.latte, 1, '100.00'), hold: true }] },
     { kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: data.snapshot.snapshotId, items: [{ ...item(IDS.latte, 1, '100.00'), portion: 'LARGE' }] },
-    { kind: 'OPEN_TAKEAWAY', orderRef: local(), items: [{ ...item(IDS.latte, 1, '115.00'), options: [{ groupId: IDS.milkGroup, optionId: 'oat' }] }] },
+    { kind: 'OPEN_TAKEAWAY', orderRef: local(), snapshotId: data.snapshot.snapshotId, items: [{ ...item(IDS.latte, 1, '115.00'), options: [{ groupId: IDS.milkGroup, optionId: 'oat' }] }] },
   ];
   for (const body of v2ops) {
     const res = apply(data, g, op(g, body));
@@ -352,6 +352,27 @@ test('v2 set menü: yemeklere bölünür (₺200 → 40/100/60), ortak setMenuId
   assert.equal(cancel.prints[0].kind, 'CANCELLATION');
   assert.equal(cancel.prints[0].only, 'printItemCancels');
   assert.equal(cancel.prints[0].items.length, 3);
+});
+
+test('v2 set menü: kullanılmış menü kimliği yeni eklemede reddedilir (iptal öbür menüyü iptal etmesin)', () => {
+  const data = freshV2();
+  const menu = setMenuItem(1);
+  const { orderRef } = openWith(data, cashier2, IDS.t1, [menu]);
+  const order = orderOf(data, orderRef);
+  const before = order.items.length;
+  // Aynı menü kimliği, yeni yemek kimlikleri — aynı adisyonda da başka adisyonda da kabul edilmez.
+  const reused = setMenuItem(1, { itemRef: menu.itemRef });
+  const again = apply(data, cashier2, op(cashier2, { kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: data.snapshot.snapshotId, items: [reused] }));
+  assert.equal(again.code, 'INVALID');
+  assert.equal(again.message, 'Set menü kimliği zaten kullanılmış');
+  assert.equal(order.items.length, before, 'hiçbir satır yazılmadı');
+  const other = local();
+  assert.equal(apply(data, cashier2, op(cashier2, { kind: 'OPEN_TABLE', orderRef: other, tableId: IDS.t3 })).status, 'applied');
+  const elsewhere = apply(data, cashier2, op(cashier2, { kind: 'ADD_ITEMS', orderRef: other, sent: true, snapshotId: data.snapshot.snapshotId, items: [setMenuItem(1, { itemRef: menu.itemRef })] }));
+  assert.equal(elsewhere.code, 'INVALID');
+  // Yeni menü kimliği geçer.
+  const fresh = apply(data, cashier2, op(cashier2, { kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: data.snapshot.snapshotId, items: [setMenuItem(1)] }));
+  assert.equal(fresh.status, 'applied', fresh.message);
 });
 
 test('v2 set menü iptali: onay eşiği menünün TAMAMINA bakar; ödenmiş tutarın altına inen iptal reddedilir', () => {
@@ -509,6 +530,45 @@ test('v2 bedelsiz kapat: kalan varsa red; tamamı ikram → kapanır (fiş istem
 
   assert.equal(apply(data, cashier2, op(cashier2, { kind: 'SETTLE_ZERO', orderRef: IDS.ownerOrder })).code, 'OWNER_TAB');
   assert.equal(apply(data, cashier2, op(cashier2, { kind: 'SETTLE_ZERO', orderRef: local() })).code, 'ORDER_NOT_FOUND');
+});
+
+test('v2 masa taşıma: kaporalı adisyon dolu masaya birleştirilmez; boş masaya taşınır, kaporasız adisyon kaporalıya katılır', () => {
+  const s = snapshotV2();
+  const cloud = s.openOrders.find((o) => o.id === IDS.cloudOrder);
+  cloud.pendingDeposit = '50.00';
+  const data = emptyHubData({ branchId: 'b1', hubKey: 'k', keyVersion: 1, hubDeviceId: 'dev-bar' });
+  acceptSnapshot(data, s, now);
+  data.mode = 'offline';
+  const deposit = orderOf(data, IDS.cloudOrder);
+  const { orderRef: busy } = openWith(data, cashier2, IDS.t1, [item(IDS.latte, 1, '100.00')]);
+  const busyOrder = orderOf(data, busy);
+
+  // Dolu masaya: masa taşıma da bütün adisyonu ürün taşıma da reddedilir, hiçbir şey değişmez.
+  const transfer = apply(data, manager2, op(manager2, { kind: 'TRANSFER', orderRef: IDS.cloudOrder, tableId: IDS.t1 }));
+  assert.equal(transfer.code, 'DEPOSIT');
+  assert.equal(transfer.message, 'Bu adisyonda kapora var — dolu masaya internet gelince birleştirin');
+  const whole = apply(data, manager2, op(manager2, {
+    kind: 'MOVE_ITEMS',
+    orderRef: IDS.cloudOrder,
+    tableId: IDS.t1,
+    newOrderRef: local(),
+    items: [{ itemRef: IDS.cloudItem, qty: 2, newItemRef: local() }],
+  }));
+  assert.equal(whole.code, 'DEPOSIT');
+  assert.equal(deposit.status, 'OPEN');
+  assert.equal(deposit.tableId, IDS.t2);
+  assert.equal(deposit.items.length, 1);
+  assert.equal(busyOrder.items.length, 1);
+
+  // Kaporasız adisyon kaporalının masasına katılır: kapora hedefte kalır.
+  assert.equal(apply(data, manager2, op(manager2, { kind: 'TRANSFER', orderRef: busy, tableId: IDS.t2 })).status, 'applied');
+  assert.equal(deposit.pendingDeposit, '50.00');
+  assert.equal(deposit.items.length, 2);
+
+  // Boş masaya taşıma serbest; kapora adisyonla gider.
+  assert.equal(apply(data, manager2, op(manager2, { kind: 'TRANSFER', orderRef: IDS.cloudOrder, tableId: IDS.t3 })).status, 'applied');
+  assert.equal(deposit.tableId, IDS.t3);
+  assert.equal(deposit.pendingDeposit, '50.00');
 });
 
 test('v2 bedelsiz kapat: görüntüdeki kapora merkeze taşınır ve kapanışı engeller; boş adisyon kapanmaz', () => {
@@ -1048,10 +1108,15 @@ test('ücret damgası: ayakta satışta açılış, ekleme ve iptal günlüğe h
   // Görüntüde ayar yok: merkez ücrete dokunmaz ama damgayı yine yazar — bulut da dokunmasın.
   const noFee = freshV2();
   const plain = local();
-  assert.equal(apply(noFee, cashier2, op(cashier2, { kind: 'OPEN_TAKEAWAY', orderRef: plain, snapshotId: noFee.snapshot.snapshotId, items: [item(IDS.latte, 1, '100.00')] })).status, 'applied');
-  assert.equal(noFee.log[noFee.log.length - 1].feeSnapshotId, noFee.snapshot.snapshotId);
-  // Damga imzaya girmez: işlem imzası değişmeden kalır (bulut imzayı işlemden doğrular).
-  assert.equal(validateOfflineOp(noFee.log[noFee.log.length - 1].op), null);
+  const signed = sign(cashier2, op(cashier2, { kind: 'OPEN_TAKEAWAY', orderRef: plain, snapshotId: noFee.snapshot.snapshotId, items: [item(IDS.latte, 1, '100.00')] }));
+  const signedOp = JSON.stringify(signed.op);
+  assert.equal(applyOp(noFee, signed, cashier2.claims, now).status, 'applied');
+  const row = noFee.log[noFee.log.length - 1];
+  assert.equal(row.feeSnapshotId, noFee.snapshot.snapshotId);
+  // Damga imzaya girmez: imza ve imzalanan işlem değişmeden kalır (bulut imzayı işlemden doğrular).
+  assert.equal(row.mac, signed.mac);
+  assert.equal(JSON.stringify(row.op), signedOp);
+  assert.equal(validateOfflineOp(row.op), null);
 });
 
 test('tam eşikte ücret yok (>=): 400 ₺ ürünle açılan satış ücretsiz', () => {
