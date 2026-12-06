@@ -274,8 +274,8 @@ function planFee(order: OfflineOrder, items: readonly OfflineOrderItem[], settin
 /** Planın sonunda adisyona eklediği ücret (kuruş). */
 const feeKurusOf = (plan: FeePlan | null): number => (plan ? plan.qty * plan.unitKurus : 0);
 
-/** Planı uygular: satırı yaratır, adedini günceller ya da kaldırır. */
-function applyFee(order: OfflineOrder, plan: FeePlan | null): void {
+/** Planı uygular: satırı yaratır (işlemin saatiyle), adedini günceller ya da kaldırır. */
+function applyFee(order: OfflineOrder, plan: FeePlan | null, at: string): void {
   if (!plan) return;
   if (plan.line === null) {
     if (plan.qty > 0 && plan.option) {
@@ -293,6 +293,7 @@ function applyFee(order: OfflineOrder, plan: FeePlan | null): void {
         comped: false,
         paidQty: 0,
         offline: true,
+        at,
         fee: 'PACKAGE',
       });
     }
@@ -328,8 +329,12 @@ export function acceptSnapshot(data: HubData, snapshot: OfflineSnapshot, now: Da
 
 // ── İşlem uygulama ──────────────────────────────────────────────────────────
 
-/** Satır hesabının (`offlineLines`) çıktısı → adisyon satırı. Durum çağıran yerde. */
-function toOrderItem(line: OfflineBuiltLine): OfflineOrderItem {
+/**
+ * Satır hesabının (`offlineLines`) çıktısı → adisyon satırı. Durum çağıran yerde.
+ * `at`: işlemin saati — kasada kalem saati ve bekleme sayacı; bulut da aktarımda
+ * satırı bu saatle yazar (`OrderItem.createdAt`).
+ */
+function toOrderItem(line: OfflineBuiltLine, at: string): OfflineOrderItem {
   return {
     id: line.itemRef,
     productId: line.productId,
@@ -343,6 +348,7 @@ function toOrderItem(line: OfflineBuiltLine): OfflineOrderItem {
     comped: false,
     paidQty: 0,
     offline: true,
+    at,
     ...(line.held ? { held: true } : {}),
     ...(line.portion !== null ? { portion: line.portion } : {}),
     ...(line.setMenu ? { setMenuId: line.setMenu.id, setMenuName: line.setMenu.name } : {}),
@@ -415,7 +421,7 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
       checkAvailable,
     });
     if (!built.ok) return { error: reject(built.code, built.message), code: built.code } as const;
-    const lines = built.lines.map(toOrderItem);
+    const lines = built.lines.map((line) => toOrderItem(line, at));
     if (lines.some((line) => itemIdTaken(line.id))) {
       return { error: reject('INVALID', 'Satır kimliği zaten kullanılmış'), code: 'INVALID' } as const;
     }
@@ -607,7 +613,7 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
       };
       data.orders.push(order);
       ticketsFor(order, 'ORDER', lines.filter((line) => !line.held));
-      applyFee(order, planFee(order, order.items, feeSettings));
+      applyFee(order, planFee(order, order.items, feeSettings), at);
       feeSnapshotId = snapshot.snapshotId;
       break;
     }
@@ -627,7 +633,7 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
       const lines = built.lines.map((line) => (op.sent && !line.held ? { ...line, status: 'PRINTED' as const } : line));
       order.items.push(...lines);
       if (op.sent) ticketsFor(order, 'ORDER', lines.filter((line) => !line.held));
-      applyFee(order, planFee(order, order.items, feeSettings));
+      applyFee(order, planFee(order, order.items, feeSettings), at);
       if (order.channel === 'TAKEAWAY') feeSnapshotId = snapshot.snapshotId;
       break;
     }
@@ -675,7 +681,7 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
         // Çevrimiçinde ikram satırı iptalle silinir.
         line.comped = false;
       }
-      applyFee(order, planFee(order, order.items, feeSettings));
+      applyFee(order, planFee(order, order.items, feeSettings), at);
       if (order.channel === 'TAKEAWAY') feeSnapshotId = snapshot.snapshotId;
       if (trimmedDiscount !== null) order.discountTotal = fromKurus(trimmedDiscount);
       if (sent.length > 0) ticketsFor(order, 'CANCELLATION', sent, { only: 'printItemCancels' });

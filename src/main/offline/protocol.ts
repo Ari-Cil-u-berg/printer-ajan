@@ -330,6 +330,13 @@ export interface OfflineOrderItem {
   /** Çevrimdışı yapıldı mı (merkezde üretildi). */
   offline?: boolean;
   /**
+   * Satırın sipariş saati (ISO): bulut satırında `OrderItem.createdAt`, kesintide
+   * eklenen satırda işlemin saati (`OfflineOp.at` — aktarımda bulut da bunu yazar).
+   * Kasada kalem saati ve masanın bekleme sayacı bundan; eski görüntüde yok
+   * (açılış saati kullanılır).
+   */
+  at?: string;
+  /**
    * v2 (`PACKAGE_FEE`): paket ücreti satırı. Ürün DEĞİL: iptal, ikram, servis,
    * taşıma yok (`FEE_LINE`), adet ve tutarı kural belirler (`packageFeeTarget`).
    */

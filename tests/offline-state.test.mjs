@@ -95,6 +95,22 @@ test('bulut adisyonuna (anlık görüntüden) çevrimdışı ürün eklenir; ayn
   assert.equal(remainingKurus(order), 35000);
 });
 
+test('kalem saati: görüntüdeki satırın saati korunur; kesintide eklenen satır işlemin saatini alır (bulut da öyle yazar)', () => {
+  const cloud = snapshot();
+  const cloudAt = '2026-12-06T09:15:00.000Z';
+  cloud.openOrders.find((o) => o.id === IDS.cloudOrder).items[0].at = cloudAt;
+  const data = emptyHubData({ branchId: 'b1', hubKey: 'k', keyVersion: 1, hubDeviceId: 'dev-bar' });
+  acceptSnapshot(data, cloud, now);
+  data.mode = 'offline';
+  const add = { ...base(IDS.waiter), kind: 'ADD_ITEMS', orderRef: IDS.cloudOrder, sent: true, snapshotId: data.snapshot.snapshotId, items: [item(IDS.tost, 1, '150.00')] };
+  assert.equal(apply(data, waiter, add).status, 'applied');
+  const order = data.orders.find((o) => o.id === IDS.cloudOrder);
+  assert.deepEqual(order.items.map((row) => row.at), [cloudAt, add.at]);
+  // Kasa saati görünümle alır; görüntünün kendisi değişmez (derin kopya).
+  assert.deepEqual(clientView(data, null).orders.find((o) => o.id === IDS.cloudOrder).items.map((row) => row.at), [cloudAt, add.at]);
+  assert.equal(cloud.openOrders.find((o) => o.id === IDS.cloudOrder).items.length, 1);
+});
+
 test('S6: iptal ve ikram yalnız yetkiliye; eşik üstü iptal onay yetkisi ister; gönderilmiş ürünün iptal fişi basılır', () => {
   const data = fresh();
   const orderRef = local();
@@ -1333,4 +1349,15 @@ test('ayarsız görüntü: bulutta ücretli adisyona ürün eklenir, merkez ücr
   assert.equal(remainingKurus(orderOf(data, cloudOrder)), 26000);
   // Ücret satırı yine ürün değil.
   assert.equal(apply(data, manager2, op(manager2, { kind: 'CANCEL_ITEM', orderRef: cloudOrder, itemRef: cloudFee, reason: 'yanlış' })).code, 'FEE_LINE');
+});
+
+test('kalem saati: kesintide açılan ayakta satışta ürün ve paket ücreti satırı işlemin saatini taşır', () => {
+  const data = freshFee();
+  const orderRef = local();
+  const open = op(cashier2, { kind: 'OPEN_TAKEAWAY', orderRef, snapshotId: data.snapshot.snapshotId, packageFeeOptionId: 'pkt', items: [item(IDS.latte, 1, '100.00')] });
+  assert.equal(apply(data, cashier2, open).status, 'applied');
+  const order = orderOf(data, orderRef);
+  assert.ok(feeOf(order));
+  assert.ok(order.items.length >= 2);
+  assert.ok(order.items.every((row) => row.at === open.at));
 });
