@@ -1,8 +1,7 @@
-İnternet kesildiğinde kasa bilgisayarı daha çok işi yürütür.
+İnternet sorunlu olduğunda internetsiz çalışmaya siz geçebilirsiniz; yazıcının adresi değişince ajan yazıcıyı kendisi bulur.
 
-- Kesintide sipariş işlerinin tamamı: masa ve ürün taşıma, ikram ve geri alma, servis edildi, kişi sayısı, hesap isteme, "sonra gelsin", porsiyon/boy, ek seçenek, set menü, al götürde paket ücreti, bedelsiz kapatma.
-- Kesintide PIN ile giriş: internet varken bir kez giriş yapılmış kasa ya da telefon, kesintide personel PIN'iyle açılır.
-- Kesintide ödeme alınınca hesap fişi, yazıcının "ödeme alınınca hesap fişi" ayarına uyar.
-- Bu yenilikler Ari Adisyon'un ve mobil uygulamanın gelecek güncellemeleriyle birlikte açılır; o zamana kadar kesintide bugünkü gibi çalışır.
+- Elle internetsiz kip: internet gidip gelirken şubeyi Sahip ya da Müdür PIN'iyle ajandan internetsiz çalışmaya alabilirsiniz. İnternet düzelince "Şimdi yükle" ile bekleyen işlemler gönderilir. Bu özellik işletmenizde açıldıktan sonra görünür.
+- Yazıcının IP adresi değişirse (örneğin modem yeniden başlayınca) ajan yazıcıyı ağda kendisi bulur. Yazıcı ayarını yeniden yapmanız gerekmez. Ajan yazıcıyı, güncellemeden sonraki ilk başarılı baskıda tanır.
+- İki yazıcının adresleri yer değiştirse bile fiş doğru yazıcıya gider.
 
 Yazıcı ve yazarkasa ayarlarınız değişmedi.
