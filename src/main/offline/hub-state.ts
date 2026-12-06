@@ -316,7 +316,12 @@ export function acceptSnapshot(data: HubData, snapshot: OfflineSnapshot, now: Da
   data.snapshot = snapshot;
   data.snapshotAt = now.toISOString();
   if (data.log.length === 0) {
-    data.orders = snapshot.openOrders.map((order) => ({ ...order, items: order.items.map((item) => ({ ...item })) }));
+    // Derin kopya: kesintideki satır ve ödeme eklemeleri görüntünün kendisini değiştirmesin.
+    data.orders = snapshot.openOrders.map((order) => ({
+      ...order,
+      items: order.items.map((item) => ({ ...item })),
+      ...(order.payments ? { payments: order.payments.map((payment) => ({ ...payment })) } : {}),
+    }));
   }
   data.seq += 1;
 }
@@ -512,6 +517,9 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
     }
     existing.items.push(...source.items);
     existing.paidTotal = fromKurus(toKurus(existing.paidTotal) + toKurus(source.paidTotal));
+    // Ödeme satırları da hedefe geçer (bulutta da ödemeler birleşen adisyona taşınır).
+    if (source.payments?.length) existing.payments = [...(existing.payments ?? []), ...source.payments];
+    delete source.payments;
     // Ham toplam (bulutta indirim satırları hedefe geçer, `sumOrder` kırpar).
     // KAMPANYA farkı: bulut birleştirmede kampanya indirimini silip yeni sepete
     // göre yeniden hesaplar; görüntüde kampanya payı ayrı olmadığından merkez
@@ -723,6 +731,8 @@ export function applyOp(data: HubData, signed: SignedOfflineOp, claims: OfflineG
       const remaining = remainingKurus(order);
       if (amount > remaining) return reject('OVERPAY', `Kalan ${fromKurus(remaining)}; fazlası para üstüdür`, order.id);
       order.paidTotal = fromKurus(toKurus(order.paidTotal) + amount);
+      // Ekrandaki "Eklenen ödemeler" listesi için (toplam yine `paidTotal`).
+      (order.payments ??= []).push({ id: op.opId, method: op.method, amount: fromKurus(amount), at });
       if (remainingKurus(order) <= 0) {
         order.status = 'CLOSED';
         order.closedAt = at;

@@ -571,6 +571,43 @@ test('v2 masa taşıma: kaporalı adisyon dolu masaya birleştirilmez; boş masa
   assert.equal(deposit.pendingDeposit, '50.00');
 });
 
+test('ödeme satırları: görüntüdekiler kopyalanır, kesintide alınan eklenir, birleştirmede hedefe geçer', () => {
+  const s = snapshotV2();
+  const cloud = s.openOrders.find((o) => o.id === IDS.cloudOrder);
+  cloud.paidTotal = '50.00';
+  cloud.payments = [{ id: 'pay-bulut-1', method: 'CARD_POS', amount: '50.00', at: '2026-12-06T09:00:00.000Z' }];
+  const data = emptyHubData({ branchId: 'b1', hubKey: 'k', keyVersion: 1, hubDeviceId: 'dev-bar' });
+  acceptSnapshot(data, s, now);
+  data.mode = 'offline';
+  const order = orderOf(data, IDS.cloudOrder);
+
+  const pay = op(cashier2, { kind: 'PAY', orderRef: IDS.cloudOrder, method: 'CASH', amount: '30.00' });
+  assert.equal(apply(data, cashier2, pay).status, 'applied');
+  assert.deepEqual(order.payments, [
+    { id: 'pay-bulut-1', method: 'CARD_POS', amount: '50.00', at: '2026-12-06T09:00:00.000Z' },
+    { id: pay.opId, method: 'CASH', amount: '30.00', at: pay.at },
+  ]);
+  assert.equal(order.paidTotal, '80.00');
+  assert.equal(data.snapshot.openOrders.find((o) => o.id === IDS.cloudOrder).payments.length, 1, 'görüntü değişmedi');
+
+  // Reddedilen ödeme satır eklemez.
+  assert.equal(apply(data, cashier2, op(cashier2, { kind: 'PAY', orderRef: IDS.cloudOrder, method: 'CASH', amount: '999.00' })).code, 'OVERPAY');
+  assert.equal(order.payments.length, 2);
+
+  // Birleştirme: kaynağın ödemeleri hedefe geçer, kaynakta kalmaz.
+  const { orderRef: other } = openWith(data, cashier2, IDS.t1, [item(IDS.latte, 1, '100.00')]);
+  const otherPay = op(cashier2, { kind: 'PAY', orderRef: other, method: 'CARD_POS', amount: '20.00' });
+  assert.equal(apply(data, cashier2, otherPay).status, 'applied');
+  assert.equal(apply(data, manager2, op(manager2, { kind: 'TRANSFER', orderRef: other, tableId: IDS.t2 })).status, 'applied');
+  assert.deepEqual(order.payments.map((p) => [p.id, p.amount]), [
+    ['pay-bulut-1', '50.00'],
+    [pay.opId, '30.00'],
+    [otherPay.opId, '20.00'],
+  ]);
+  assert.equal(order.paidTotal, '100.00');
+  assert.equal(orderOf(data, other).payments, undefined);
+});
+
 test('v2 bedelsiz kapat: görüntüdeki kapora merkeze taşınır ve kapanışı engeller; boş adisyon kapanmaz', () => {
   const s = snapshotV2();
   const cloud = s.openOrders.find((o) => o.id === IDS.cloudOrder);

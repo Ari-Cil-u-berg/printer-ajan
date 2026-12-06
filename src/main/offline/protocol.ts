@@ -373,6 +373,27 @@ export interface OfflineOrder {
    * (`chosenPackageFeeOption` eski/ilk seçeneğe bağlar). Alan yoksa ücret yok.
    */
   packageFee?: { optionId: string | null };
+  /**
+   * Alınan ödemeler — YALNIZ ekrandaki liste için ("Eklenen ödemeler"); hesabın
+   * toplamı her zaman `paidTotal`. Bulut görüntüsünde kesinti öncesi ödemeler,
+   * merkez kesintide aldığını ekler. Eski merkez kesintidekileri yazmaz: ekran
+   * `paidTotal` ile farkı tek satırda gösterir. Kişi verisi yok (cari, not, alan kişi).
+   */
+  payments?: OfflineOrderPayment[];
+}
+
+/** Adisyonun bir ödemesi — çevrimiçi `GET /orders/:id/payments` satırının kesintideki özü. */
+export interface OfflineOrderPayment {
+  /** Bulut ödeme kimliği ya da kesintide alınanın işlem kimliği (`opId`). */
+  id: string;
+  /** `PaymentMethod` (kesintide yalnız `CASH` / `CARD_POS`). */
+  method: string;
+  /** Ondalık metin, bahşiş hariç (çevrimiçi liste gibi). */
+  amount: string;
+  /** İade edilen (ondalık metin); yoksa alan yok. */
+  refundedAmount?: string;
+  /** ISO zaman. */
+  at: string;
 }
 
 // ── İşlemler (istemci → merkez → bulut) ─────────────────────────────────────
