@@ -132,6 +132,21 @@ export class Agent extends EventEmitter {
     this.offlineHub.on('changed', () => this.emitStatus());
   }
 
+  /** Elle internetsiz kip (§17) — ajan penceresinin düğmeleri. */
+  async offlineManual(on: boolean, pin: string): Promise<StatusSnapshot> {
+    const hub = this.offlineHub;
+    if (!hub) throw new Error('Kesinti merkezi bu bilgisayarda açık değil');
+    if (on) await hub.manualOn(pin);
+    else await hub.manualOff(pin);
+    return this.status();
+  }
+
+  async offlineUpload(): Promise<{ sent: number; left: number; rejected: number }> {
+    const hub = this.offlineHub;
+    if (!hub) throw new Error('Kesinti merkezi bu bilgisayarda açık değil');
+    return hub.uploadNow();
+  }
+
   stop(): void {
     void this.offlineHub?.stop();
     this.queue.stop();

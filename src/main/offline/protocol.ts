@@ -205,6 +205,11 @@ export interface OfflineGrantResponse {
    * görüntü okuyamaz. Eski sunucuda yok.
    */
   ticket?: OfflineTicket;
+  /**
+   * Şube elle internetsiz kipte (06.12.2026, §17): cihaz merkeze bakıp geçsin.
+   * Yoksa kip kapalı (ya da eski sunucu).
+   */
+  manual?: true;
 }
 
 export interface OfflineTicket {
@@ -324,6 +329,23 @@ export interface OfflineSnapshot {
    * değişince geçersiz. Yoksa (eski sunucu, PIN'li personel yok) PIN girişi yok.
    */
   pinLogins?: OfflinePinLogin[];
+  /**
+   * Elle internetsiz kip (06.12.2026, §17). Bulut şubeyi elle kipte tutuyorsa
+   * vardır; yoksa kip kapalı → merkez elle kipteyse dönüşü başlatır.
+   */
+  manual?: { since: string };
+  /**
+   * Elle kipte internet varken kendiliğinden yükleme aralığı (dakika). HAZIR
+   * ama KAPALI (kullanıcı kararı 06.12.2026): bulut bugün göndermiyor.
+   * Yoksa ya da 0'sa yalnız "Şimdi yükle" düğmesi.
+   */
+  manualAutoUploadMinutes?: number;
+  /**
+   * Bu şubede elle kip açılabilir (modül pakette + Sahip izni). Ajan
+   * "İnternetsiz çalış" düğmesini yalnız bu varken gösterir (menü = paket
+   * içeriği). Kip açıkken izin kalkarsa alan gider, `manual` da gider.
+   */
+  manualAllowed?: true;
 }
 
 export interface OfflinePrinterRoute {
@@ -783,6 +805,11 @@ export interface OfflineHubPing {
   features?: OfflineFeature[];
   /** Ajanın kendi yetenekleri (bulutun kabulünden bağımsız). Yoksa eski ajan. */
   hubCaps?: OfflineHubCap[];
+  /**
+   * Elle internetsiz kip (06.12.2026, §17): merkez BİLEREK `offline`. İstemci
+   * bulut yanıt verse de merkeze geçer. Yoksa kendiliğinden kesinti/çevrimiçi.
+   */
+  manual?: true;
 }
 
 /**
@@ -791,9 +818,26 @@ export interface OfflineHubPing {
  *     (cihaz biletiyle; `OfflinePinLoginResult`).
  *   - `AUTO_BILL`: `/v1/bill` `auto: true` alır; kapanışın kendiliğinden fişi kasa
  *     yazıcısının "ödeme alınınca hesap fişi" ayarına uyar (`Printer.autoPrintBill`).
+ *   - `MANUAL`: elle internetsiz kip (ajan penceresinden, §17); `ping.manual`.
  */
-export type OfflineHubCap = 'AUTO_BILL' | 'PIN_LOGIN';
-export const OFFLINE_HUB_CAPS: readonly OfflineHubCap[] = ['AUTO_BILL', 'PIN_LOGIN'];
+export type OfflineHubCap = 'AUTO_BILL' | 'PIN_LOGIN' | 'MANUAL';
+export const OFFLINE_HUB_CAPS: readonly OfflineHubCap[] = ['AUTO_BILL', 'PIN_LOGIN', 'MANUAL'];
+
+/**
+ * Ajan → bulut: elle internetsiz kipi aç/kapat (`POST /agent/offline/manual`,
+ * 06.12.2026, §17). PIN'i bulut doğrular (`offline:manual` yetkisi).
+ */
+export interface OfflineManualRequest {
+  on: boolean;
+  pin: string;
+}
+
+export interface OfflineManualResponse {
+  /** Açıksa başlangıç zamanı; kapandıysa `null`. */
+  since: string | null;
+  /** Açan/kapatan kişinin kısa adı (ajan penceresinde gösterilir). */
+  by: string;
+}
 
 // ── Doğrulama ve kararlı JSON ────────────────────────────────────────────────
 

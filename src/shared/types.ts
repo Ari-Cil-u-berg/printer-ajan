@@ -607,6 +607,12 @@ export interface StatusSnapshot {
     listening: boolean;
     addresses: string[];
     unprintable: number;
+    /** Elle internetsiz kip (§17). */
+    manual: { since: string; by: string | null } | null;
+    manualAllowed: boolean;
+    cloudReachable: boolean;
+    autoUploadMinutes: number;
+    lastUploadAt: string | null;
   };
 }
 

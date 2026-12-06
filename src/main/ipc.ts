@@ -305,6 +305,19 @@ export function registerIpc(
     }),
   );
 
+  // --- elle internetsiz kip (§17) ------------------------------------------
+  // PIN yalnız buluta gider (doğrulama orada); burada biçim denetlenir, saklanmaz, loglanmaz.
+
+  ipcMain.handle('offline:manual', (_e, on: unknown, pin: unknown) =>
+    guard(() => {
+      if (typeof on !== 'boolean') throw new Error('Geçersiz istek');
+      if (typeof pin !== 'string' || !/^\d{4,8}$/.test(pin)) throw new Error('PIN 4–8 rakam olmalı');
+      return agent.offlineManual(on, pin);
+    }),
+  );
+
+  ipcMain.handle('offline:upload', () => guard(() => agent.offlineUpload()));
+
   ipcMain.handle('okc:retry', () => guard(() => agent.retryPendingSale()));
 
   ipcMain.handle('okc:cancel', () => guard(() => agent.okc.cancelPending()));
