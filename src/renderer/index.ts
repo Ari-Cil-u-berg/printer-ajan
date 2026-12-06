@@ -114,6 +114,7 @@ interface StatusSnapshot {
     cloudReachable: boolean;
     autoUploadMinutes: number;
     lastUploadAt: string | null;
+    held?: string | null;
   };
 }
 
@@ -738,27 +739,43 @@ $('bridgeCode').addEventListener('keydown', (e) => {
 // --- elle internetsiz kip (§17) ---------------------------------------------
 // PIN kutusu her denemeden sonra boşaltılır; değer hiçbir yerde saklanmaz.
 
+/** Üç elle-kip düğmesi tek bayrakla kilitlenir: biri sürerken diğeri (ya da aynısı) tıklanamaz. */
+let offlineBusy = false;
+const offlineButtons = () => ['offlineManualOnBtn', 'offlineManualOffBtn', 'offlineUploadBtn'].map((id) => $<HTMLButtonElement>(id));
+
+async function withOfflineBusy(task: () => Promise<void>): Promise<void> {
+  if (offlineBusy) return;
+  offlineBusy = true;
+  offlineButtons().forEach((btn) => (btn.disabled = true));
+  try {
+    await task();
+  } finally {
+    offlineBusy = false;
+    offlineButtons().forEach((btn) => (btn.disabled = false));
+  }
+}
+
 async function switchOfflineManual(on: boolean): Promise<void> {
+  if (offlineBusy) return;
   const input = $<HTMLInputElement>('offlinePin');
   const pin = input.value.trim();
   if (!/^\d{4,8}$/.test(pin)) return setMsg($('offlineMsg'), 'Sahip ya da Müdür PIN\'ini girin (4 rakam).', 'bad');
-  const buttons = ['offlineManualOnBtn', 'offlineManualOffBtn', 'offlineUploadBtn'].map((id) => $<HTMLButtonElement>(id));
-  buttons.forEach((btn) => (btn.disabled = true));
-  setMsg($('offlineMsg'), on ? 'Açılıyor — şubenin son hâli alınıyor…' : 'Kapatılıyor…');
-  const res = await bridge.offlineManual(on, pin);
-  input.value = '';
-  buttons.forEach((btn) => (btn.disabled = false));
-  if (!res.ok) return setMsg($('offlineMsg'), res.error, 'bad');
-  setMsg(
-    $('offlineMsg'),
-    on
-      ? 'Elle internetsiz kip açık. Kasa ve telefonlar birkaç saniye içinde bu bilgisayara geçer.'
-      : res.data.offline && res.data.offline.pending > 0
-        ? 'İnternete dönülüyor — bekleyen işlemler aktarılıyor.'
-        : 'İnternete dönüldü. Kasa ve telefonlar buluta geçiyor.',
-    'ok',
-  );
-  render(res.data);
+  await withOfflineBusy(async () => {
+    setMsg($('offlineMsg'), on ? 'Açılıyor — şubenin son hâli alınıyor…' : 'Kapatılıyor…');
+    const res = await bridge.offlineManual(on, pin);
+    input.value = '';
+    if (!res.ok) return setMsg($('offlineMsg'), res.error, 'bad');
+    setMsg(
+      $('offlineMsg'),
+      on
+        ? 'Elle internetsiz kip açık. Kasa ve telefonlar birkaç saniye içinde bu bilgisayara geçer.'
+        : res.data.offline && res.data.offline.pending > 0
+          ? 'İnternete dönülüyor — bekleyen işlemler aktarılıyor.'
+          : 'İnternete dönüldü. Kasa ve telefonlar buluta geçiyor.',
+      'ok',
+    );
+    render(res.data);
+  });
 }
 
 $('offlineManualOnBtn').addEventListener('click', () => void switchOfflineManual(true));
@@ -769,20 +786,19 @@ $('offlinePin').addEventListener('keydown', (e) => {
   $(offVisible ? 'offlineManualOffBtn' : 'offlineManualOnBtn').click();
 });
 
-$('offlineUploadBtn').addEventListener('click', async () => {
-  const btn = $<HTMLButtonElement>('offlineUploadBtn');
-  btn.disabled = true;
-  setMsg($('offlineMsg'), 'Yükleniyor…');
-  const res = await bridge.offlineUpload();
-  btn.disabled = false;
-  if (!res.ok) return setMsg($('offlineMsg'), res.error, 'bad');
-  const { sent, left, rejected } = res.data;
-  if (sent === 0 && left === 0) return setMsg($('offlineMsg'), 'Bekleyen işlem yok — hepsi bulutta.', 'ok');
-  const parts = [`${sent} işlem buluta gitti`];
-  if (rejected > 0) parts.push(`${rejected} tanesi işlenemedi (Yönetim'e bildirildi)`);
-  if (left > 0) parts.push(`${left} işlem bekliyor`);
-  setMsg($('offlineMsg'), `${parts.join(' · ')}.`, rejected > 0 || left > 0 ? 'bad' : 'ok');
-});
+$('offlineUploadBtn').addEventListener('click', () =>
+  void withOfflineBusy(async () => {
+    setMsg($('offlineMsg'), 'Yükleniyor…');
+    const res = await bridge.offlineUpload();
+    if (!res.ok) return setMsg($('offlineMsg'), res.error, 'bad');
+    const { sent, left, rejected } = res.data;
+    if (sent === 0 && left === 0) return setMsg($('offlineMsg'), 'Bekleyen işlem yok — hepsi bulutta.', 'ok');
+    const parts = [`${sent} işlem buluta gitti`];
+    if (rejected > 0) parts.push(`${rejected} tanesi işlenemedi (Yönetim'e bildirildi)`);
+    if (left > 0) parts.push(`${left} işlem bekliyor`);
+    setMsg($('offlineMsg'), `${parts.join(' · ')}.`, rejected > 0 || left > 0 ? 'bad' : 'ok');
+  }),
+);
 
 $('bridgeUnpairBtn').addEventListener('click', async () => {
   const res = await bridge.unpairBridge()
@@ -1590,7 +1606,8 @@ function renderOffline(s: StatusSnapshot): void {
     const upload = document.getElementById('offlineUploadBtn');
     if (upload) upload.textContent = hub.pending > 0 ? `Şimdi yükle (${hub.pending})` : 'Şimdi yükle';
   }
-  set('offlineMode', hub.listening ? mode : `${mode} (ağ ucu kapalı)`);
+  const modeText = hub.held ? `${mode} — ${hub.held}` : mode;
+  set('offlineMode', hub.listening ? modeText : `${modeText} (ağ ucu kapalı)`);
   set('offlinePending', String(hub.pending));
   set('offlineRejected', hub.rejected > 0 ? `${hub.rejected} — Yönetim'e bildirildi` : '0');
   set('offlineSnapshot', hub.snapshotAt ? timeOf(hub.snapshotAt) : 'Henüz yok');

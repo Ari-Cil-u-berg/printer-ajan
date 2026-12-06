@@ -658,7 +658,7 @@ function manualCloud() {
 function makeManualHub(cloud, dir, jobs, extra = {}) {
   return new OfflineHub({
     apiBaseUrl: () => 'https://api.test',
-    pairings: () => PAIRINGS,
+    pairings: extra.pairings ?? (() => PAIRINGS),
     token: (deviceId) => `tok-${deviceId}`,
     enqueue: (job) => jobs.push(job),
     posOrigin: async () => POS,
@@ -666,7 +666,7 @@ function makeManualHub(cloud, dir, jobs, extra = {}) {
     cipher: fakeCipher,
     host: '127.0.0.1',
     port: 0,
-    fetchImpl: cloud.fetch,
+    fetchImpl: (url, init) => cloud.fetch(url, init), // sonradan değiştirilen cloud.fetch geçerli olsun,
     ...(extra.now ? { now: extra.now } : {}),
     timings: {
       offlineAfterMs: 40,
@@ -896,4 +896,101 @@ test('elle kip otomatik yükleme: bulut göndermezse KAPALI; gönderirse aralık
     await hub.refresh();
     assert.equal(hub.status().autoUploadMinutes, 0);
   });
+});
+
+// ── Elle kip: aktarım sınırı, merkez rolü bırakma, sayımlar (inceleme düzeltmeleri) ──
+
+/** Elle kipi açar, bir adisyon açıp ürün ekleyen işlemleri gönderir (günlükte 2 işlem). */
+async function manualHubWithOps(t, extra = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-manual-fix-'));
+  const cloud = manualCloud();
+  const hub = makeManualHub(cloud, dir, [], extra);
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub' && hub.status().snapshotAt !== null);
+  await hub.manualOn(MANAGER_PIN);
+  const port = hub.port();
+  const orderRef = local();
+  const addOps = async (n = 1) => {
+    const ops = [];
+    for (let i = 0; i < n; i += 1) {
+      ops.push(
+        sign(waiter, {
+          ...base(IDS.waiter),
+          kind: 'ADD_ITEMS',
+          orderRef,
+          sent: false,
+          snapshotId: snapshot().snapshotId,
+          items: [{ itemRef: local(), productId: IDS.latte, qty: 1, unitPrice: '100.00' }],
+        }),
+      );
+    }
+    return call(port, waiter, '/v1/ops', { ops });
+  };
+  await call(port, waiter, '/v1/ops', { ops: [sign(waiter, { ...base(IDS.waiter), kind: 'OPEN_TABLE', orderRef, tableId: IDS.t1 })] });
+  return { dir, cloud, hub, port, addOps };
+}
+
+test('elle kip: bulut yüklemeyi reddederse Şimdi yükle süre içinde döner, işlem kaybolmaz', async (t) => {
+  const { cloud, hub, addOps } = await manualHubWithOps(t, { timings: { userDrainMs: 300, errorRetryMs: 20 } });
+  await addOps();
+  const inner = cloud.fetch;
+  let refuse = true;
+  cloud.fetch = async (url, init) => (refuse && url.endsWith('/agent/offline/sync') ? { ok: false, status: 401, json: async () => ({}) } : inner(url, init));
+  const started = Date.now();
+  await assert.rejects(hub.uploadNow(), /Bulut yüklemeyi kabul etmedi \(HTTP 401\)/);
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(hub.status().pending, 2);
+  // Meşgul (409): süre dolunca "yanıt vermedi".
+  cloud.fetch = async (url, init) => (url.endsWith('/agent/offline/sync') ? { ok: false, status: 409, json: async () => ({}) } : inner(url, init));
+  await assert.rejects(hub.uploadNow(), /yanıt vermedi/);
+  // Düğme serbest kalır: bulut düzelince arka plandaki aynı aktarım ya da yeni basış yükler.
+  cloud.fetch = inner;
+  refuse = false;
+  const result = await hub.uploadNow();
+  assert.equal(result.left, 0);
+  assert.equal(hub.status().pending, 0);
+});
+
+test('elle kip: başarılı aktarım eski "bulut yok" bayrağını siler; sayım gerçek sonuçlardan', async (t) => {
+  const { cloud, hub, addOps } = await manualHubWithOps(t);
+  await addOps();
+  hub.setCloudConnected(false);
+  assert.equal(hub.status().cloudReachable, false);
+  const inner = cloud.fetch;
+  let injected = false;
+  cloud.fetch = async (url, init) => {
+    if (url.endsWith('/agent/offline/sync') && !injected) {
+      injected = true;
+      await addOps(); // yükleme sürerken yeni işlem gelir
+    }
+    return inner(url, init);
+  };
+  const result = await hub.uploadNow();
+  assert.deepEqual(result, { sent: 3, left: 0, rejected: 0 }, 'OPEN_TABLE + 2 ADD_ITEMS');
+  assert.equal(hub.status().cloudReachable, true);
+});
+
+test('merkez rolü bırakılırken aktarılmamış işlem silinmez; aktarılabilince bırakılır', async (t) => {
+  let pairings = PAIRINGS;
+  const { dir, cloud, hub, addOps } = await manualHubWithOps(t, { pairings: () => pairings, timings: { resignDrainMs: 200, errorRetryMs: 20 } });
+  await addOps();
+  const inner = cloud.fetch;
+  let refuse = true;
+  cloud.fetch = async (url, init) => (refuse && url.endsWith('/agent/offline/sync') ? { ok: false, status: 401, json: async () => ({}) } : inner(url, init));
+  pairings = [];
+  await hub.refresh();
+  assert.equal(hub.status().role, 'hub');
+  assert.equal(hub.status().pending, 2);
+  assert.match(hub.status().held ?? '', /bekleyen işlem/);
+  assert.ok(fs.readdirSync(dir).length > 0, 'günlük dosyası durur');
+  // Bekletilen merkez cihazlara kapalı: yeni yazma almaz (iki merkez olmasın).
+  const late = await addOps();
+  assert.equal(late.status, 503);
+  assert.equal(late.error, 'not-hub');
+  assert.equal(hub.status().pending, 2);
+  refuse = false;
+  await hub.refresh();
+  assert.equal(hub.status().role, 'none');
+  assert.equal(cloud.synced.length, 2);
 });

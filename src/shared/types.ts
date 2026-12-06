@@ -613,6 +613,7 @@ export interface StatusSnapshot {
     cloudReachable: boolean;
     autoUploadMinutes: number;
     lastUploadAt: string | null;
+    held?: string | null;
   };
 }
 
