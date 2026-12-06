@@ -187,6 +187,28 @@ test('bulutun reddettiği işlem ayrı listeye alınır; görünüm menüyü yal
   assert.equal(clientView(data, data.snapshot.snapshotId).static, undefined);
 });
 
+test('patron adları görünümle kasaya gider; masanın ve hesabın patron numarası korunur', () => {
+  const base = snapshot();
+  const people = [{ id: 'patron-1', name: 'Ortak 1' }];
+  const data = emptyHubData({ branchId: 'b1', hubKey: 'k', keyVersion: 1, hubDeviceId: 'dev-bar' });
+  acceptSnapshot(
+    data,
+    {
+      ...base,
+      tables: base.tables.map((t) => (t.id === IDS.t1 ? { ...t, ownerTab: true, ownerTabPersonId: 'patron-1' } : t)),
+      openOrders: base.openOrders.map((o) => ({ ...o, ownerTab: true, ownerTabPersonId: 'patron-1' })),
+      ownerTabPeople: people,
+    },
+    now,
+  );
+  const view = clientView(data, null);
+  assert.deepEqual(view.static.ownerTabPeople, people);
+  assert.equal(view.static.tables.find((t) => t.id === IDS.t1).ownerTabPersonId, 'patron-1');
+  assert.equal(view.orders[0].ownerTabPersonId, 'patron-1');
+  // Eski bulut alanı göndermez: görünümde de yok.
+  assert.equal(clientView(fresh(), null).static.ownerTabPeople, undefined);
+});
+
 test('hesap fişi: ikram sıfır, kalan doğru; Ç-numarası iş gününe göre sıfırlanır', () => {
   const data = fresh();
   const orderRef = local();

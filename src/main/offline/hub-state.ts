@@ -1064,6 +1064,8 @@ export function clientView(data: HubData, known: string | null) {
             features: hubFeatures(snapshot),
             ...(snapshot.pricing ? { pricing: snapshot.pricing } : {}),
             ...(snapshot.packageFee ? { packageFee: snapshot.packageFee } : {}),
+            // Kartta patron adı (yalnız görüntüdeki patronlar; numara + ad).
+            ...(snapshot.ownerTabPeople ? { ownerTabPeople: snapshot.ownerTabPeople } : {}),
           },
         }
       : {}),

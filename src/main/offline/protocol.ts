@@ -190,8 +190,10 @@ export interface OfflineSnapshot {
   /**
    * `ownerTab`: patron masası (masaya bağlı kişi, modül açık) — kesintide
    * adisyon ya da ürün oraya taşınamaz (çevrimiçinde yetkili onayı ister).
+   * `ownerTabPersonId`: bağlı patronun numarası (ad `ownerTabPeople`'da) — yalnız
+   * kartta adı göstermek için; eski görüntüde yok.
    */
-  tables: { id: string; name: string; sectionId: string | null; sort: number; ownerTab?: boolean }[];
+  tables: { id: string; name: string; sectionId: string | null; sort: number; ownerTab?: boolean; ownerTabPersonId?: string }[];
   categories: { id: string; name: string; sort: number }[];
   products: OfflineProduct[];
   /** Yalnız masa ve ayakta satış adisyonları; paket servis yok. */
@@ -220,6 +222,14 @@ export interface OfflineSnapshot {
    * varsa ve ayar açıksa yazılır; yoksa kesintide ücret eklenmez.
    */
   packageFee?: PackageFeeSettings;
+  /**
+   * Patron adları (`owner_tabs`, kullanıcı kararı 06.12.2026) — kesintide patron
+   * masası kartı "Ödeme yok" yerine adı gösterebilsin. YALNIZ görüntüdeki bir
+   * masaya bağlı ya da açık hesabı olan patronlar; yalnız numara + ad (en çok
+   * 20 × 60, `Tenant.ownerTabPeople`). Adisyona kopyalanmaz. Modül kapalıysa ya
+   * da kimse yoksa alan yok.
+   */
+  ownerTabPeople?: { id: string; name: string }[];
 }
 
 export interface OfflinePrinterRoute {
@@ -360,6 +370,8 @@ export interface OfflineOrder {
   billRequested?: boolean;
   /** v2: patron hesabı — kesintide taşınmaz, birleştirilmez. */
   ownerTab?: boolean;
+  /** Patron hesabının patronu (numara; ad `OfflineSnapshot.ownerTabPeople`'da). Yalnız kartta ad için. */
+  ownerTabPersonId?: string;
   /** v2: masa taşımada başka adisyona katıldı (`status: 'CLOSED'`); katıldığı adisyon. */
   mergedInto?: string;
   /**
