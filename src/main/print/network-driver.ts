@@ -29,6 +29,18 @@ export class PrinterUnreachableError extends Error {
 }
 
 /**
+ * Bağlanıldı ama adreste BAŞKA bir cihaz var (MAC tutmadı) — fiş gönderilmedi.
+ * Modem iki yazıcının IP'sini takas edince mutfak fişi bara basılıyordu
+ * (06.12.2026 inceleme). Tek bayt gitmediği için "ulaşılamadı" gibi aranabilir.
+ */
+export class PrinterMismatchError extends PrinterUnreachableError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PrinterMismatchError';
+  }
+}
+
+/**
  * Raw TCP:9100 (JetDirect). No driver, no native code — open socket, write ESC/POS bytes.
  * Resolves once the bytes are flushed and the socket closes cleanly.
  *
@@ -43,17 +55,23 @@ export class PrinterUnreachableError extends Error {
  * "written" only means the operating system took the bytes — on Windows even
  * with the printer not reading at all — so it is no proof of paper, and a
  * retry is what gets a stuck printer's ticket printed once it recovers.
+ *
+ * `verify` (isteğe bağlı) bağlantı kurulduktan SONRA, tek bayt yazılmadan ÖNCE
+ * çağrılır: `false` → `PrinterMismatchError`, fiş gönderilmez. Doğrulama hata
+ * verirse baskı engellenmez (bilinmiyor ≠ yanlış cihaz).
  */
 export function printOverNetwork(
   host: string,
   port: number,
   data: Buffer,
   timings: NetworkPrintTimings = TIMINGS,
+  verify?: () => Promise<boolean>,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
     let settled = false;
     let connected = false;
+    let writing = false;
     // Bağlantı kurulmadan önceki hata "ulaşılamadı"dır; sonrası düz Error.
     const fail = (message: string) =>
       done(connected ? new Error(message) : new PrinterUnreachableError(message));
@@ -69,18 +87,38 @@ export function printOverNetwork(
     socket.once('timeout', () => fail(`Yazıcı yanıt vermiyor (${host}:${port})`));
     socket.once('error', (err) => fail(`Yazıcıya bağlanılamadı (${host}:${port}): ${err.message}`));
 
-    socket.connect(port, host, () => {
-      connected = true;
-      socket.setTimeout(timings.writeTimeoutMs);
+    const write = () => {
+      if (settled) return;
+      writing = true;
       socket.write(data, (err) => {
         if (err) return done(err);
         socket.setTimeout(timings.closeWaitMs);
         // end() flushes; 'close' confirms the printer accepted the stream.
         socket.end();
       });
+    };
+
+    socket.connect(port, host, () => {
+      connected = true;
+      socket.setTimeout(timings.writeTimeoutMs);
+      if (!verify) return write();
+      verify().then(
+        (ok) => {
+          if (settled) return;
+          if (!ok) {
+            return done(new PrinterMismatchError(`Bu adreste başka bir cihaz var (${host}:${port}) — fiş gönderilmedi`));
+          }
+          write();
+        },
+        () => write(),
+      );
     });
 
-    socket.once('close', () => done());
+    // Yazmaya başlamadan kapanan bağlantı (doğrulama beklerken) baskı DEĞİLDİR:
+    // tek bayt gitmedi, "ulaşılamadı" sayılır.
+    socket.once('close', () =>
+      done(writing ? undefined : new PrinterUnreachableError(`Yazıcı bağlantıyı kapattı (${host}:${port})`)),
+    );
   });
 }
 

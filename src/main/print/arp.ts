@@ -53,6 +53,13 @@ const defaultExec: ExecFn = (file, args, timeoutMs) =>
     );
   });
 
+/** `arp`'ın tam yolu: PATH'e konan aynı adlı bir dosya araya giremesin. */
+export function arpCommand(platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env): string {
+  if (platform === 'win32') return `${env.SystemRoot || 'C:\\Windows'}\\System32\\arp.exe`;
+  if (platform === 'darwin') return '/usr/sbin/arp';
+  return 'arp';
+}
+
 /** `host`'un MAC'i; adres özel IPv4 değilse hiç çalıştırmaz. Hata olursa null (asla fırlatmaz). */
 export async function lookupMac(
   host: string,
@@ -62,7 +69,7 @@ export async function lookupMac(
   if (!isPrivateIpv4(host)) return null;
   const args = platform === 'win32' ? ['-a', host] : ['-n', host];
   try {
-    return parseArpMac(await exec('arp', args, 3000), host);
+    return parseArpMac(await exec(arpCommand(platform), args, 3000), host);
   } catch {
     return null;
   }

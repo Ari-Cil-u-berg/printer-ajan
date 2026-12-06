@@ -4,9 +4,9 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isPrivateIpv4, lookupMac, normalizeMac, parseArpMac } from '../dist/main/print/arp.js';
+import { arpCommand, isPrivateIpv4, lookupMac, normalizeMac, parseArpMac } from '../dist/main/print/arp.js';
 import { PrintEngine } from '../dist/main/print/engine.js';
-import { PrinterUnreachableError } from '../dist/main/print/network-driver.js';
+import { PrinterMismatchError, PrinterUnreachableError } from '../dist/main/print/network-driver.js';
 import { PrinterRelocator } from '../dist/main/print/relocator.js';
 import { AddressReporter } from '../dist/main/print/address-reporter.js';
 
@@ -55,7 +55,11 @@ test('ARP: IP kalıbı sıkı; geçersizse arp hiç çalışmaz', async () => {
   let args;
   const out = await lookupMac('192.168.1.57', async (f, a) => { args = [f, a]; return '192.168.1.57 aa-bb-cc-dd-ee-ff dynamic'; }, 'win32');
   assert.equal(out, MAC);
-  assert.deepEqual(args, ['arp', ['-a', '192.168.1.57']]);
+  assert.deepEqual(args, [arpCommand('win32'), ['-a', '192.168.1.57']]);
+  // Tam yol: PATH'e konan sahte `arp` araya giremez.
+  assert.equal(arpCommand('win32', { SystemRoot: 'D:\\Win' }), 'D:\\Win\\System32\\arp.exe');
+  assert.equal(arpCommand('win32', {}), 'C:\\Windows\\System32\\arp.exe');
+  assert.equal(arpCommand('darwin'), '/usr/sbin/arp');
   assert.equal(await lookupMac('192.168.1.57', async () => { throw new Error('yok'); }, 'linux'), null);
 });
 
@@ -76,7 +80,7 @@ function setup({ target = { kind: 'network', host: '192.168.1.23', port: 9100, m
     printers: { KITCHEN: printer },
     pairings: [{ deviceId: 'dev1', printerName: 'Mutfak', stations: ['KITCHEN'], tenantId: 't', branchId: 'b', tenantName: 'T', branchName: 'B', pairedAt: 'x', local: printer }],
   });
-  const calls = { scan: 0, arp: 0, sends: [], reports: [], changed: 0 };
+  const calls = { scan: 0, arp: 0, sends: [], written: [], reports: [], changed: 0 };
   let now = 1_000_000;
   const relocator = new PrinterRelocator({
     scan: async () => { calls.scan++; return hosts; },
@@ -87,13 +91,17 @@ function setup({ target = { kind: 'network', host: '192.168.1.23', port: 9100, m
     changed: () => calls.changed++,
   });
   const engine = new PrintEngine(() => ({ printer: store.get().pairings[0].local, label: 'x' }), undefined, {
-    send: async (host, port) => {
+    // Gerçek sürücü gibi: bağlan → (varsa) doğrula → yaz.
+    send: async (host, port, _bytes, _timings, verify) => {
       calls.sends.push(`${host}:${port}`);
-      if (afterConnectFail && host === '192.168.1.23') throw new Error('Yazıcıya bağlanılamadı (yazma)');
       if (!up.includes(host)) throw new PrinterUnreachableError(`Yazıcıya bağlanılamadı (${host}:${port}): ETIMEDOUT`);
+      if (verify && !(await verify())) throw new PrinterMismatchError(`Bu adreste başka bir cihaz var (${host}:${port})`);
+      if (afterConnectFail && host === '192.168.1.23') throw new Error('Yazıcıya bağlanılamadı (yazma)');
+      calls.written.push(`${host}:${port}`);
     },
     printed: (t) => relocator.learn(t),
     relocate: (t) => relocator.relocate(t),
+    verify: (t) => relocator.verify(t),
   });
   return { engine, store, calls, printer, advance: (ms) => { now += ms; } };
 }
@@ -126,7 +134,7 @@ test('bulunamazsa özgün hata fırlatılır', async () => {
 });
 
 test('bağlandıktan sonraki hatada arama ve yeniden deneme YOK', async () => {
-  const { engine, calls, printer } = setup({ afterConnectFail: true });
+  const { engine, calls, printer } = setup({ afterConnectFail: true, up: ['192.168.1.23', '192.168.1.57'] });
   await assert.rejects(printOnce(engine, printer), /yazma/);
   assert.equal(calls.scan, 0);
   assert.equal(calls.sends.length, 1);
@@ -154,6 +162,49 @@ test('eşzamanlı çağıranlar aynı taramayı paylaşır', async () => {
   assert.equal(calls.scan, 1);
   assert.ok(results.every((r) => r.status === 'fulfilled'));
   assert.equal(calls.reports.length, 1);
+});
+
+test('IP takası: adreste başka yazıcı (MAC farklı) → fiş oraya GİTMEZ, doğru yazıcı bulunup basılır', async () => {
+  const OTHER = '11:22:33:44:55:66';
+  const { engine, store, calls, printer } = setup({
+    up: ['192.168.1.23', '192.168.1.57'],
+    hosts: ['192.168.1.23', '192.168.1.57'],
+    arp: { '192.168.1.23': OTHER, '192.168.1.57': MAC },
+  });
+  await printOnce(engine, printer);
+  assert.deepEqual(calls.written, ['192.168.1.57:9100'], 'bar yazıcısına tek bayt gitmedi');
+  assert.equal(store.get().pairings[0].local.target.host, '192.168.1.57');
+  assert.equal(calls.reports.length, 1);
+});
+
+test('IP takası, doğru yazıcı bulunamadı → fiş basılmaz, hata görünür', async () => {
+  const { engine, store, calls, printer } = setup({
+    up: ['192.168.1.23'],
+    hosts: ['192.168.1.23'],
+    arp: { '192.168.1.23': '11:22:33:44:55:66' },
+  });
+  await assert.rejects(printOnce(engine, printer), (e) => e instanceof PrinterMismatchError);
+  assert.deepEqual(calls.written, []);
+  assert.equal(store.get().pairings[0].local.target.host, '192.168.1.23');
+});
+
+test('ARP adresi bilmiyorsa (boş) baskı engellenmez, arama yok', async () => {
+  const { engine, calls, printer } = setup({ up: ['192.168.1.23'], arp: {} });
+  await printOnce(engine, printer);
+  assert.deepEqual(calls.written, ['192.168.1.23:9100']);
+  assert.equal(calls.scan, 0);
+});
+
+test('aynı MAC birden çok adreste (MAC çeviren tekrarlayıcı) → taşınmaz', async () => {
+  const { engine, store, calls, printer } = setup({
+    hosts: ['192.168.1.57', '192.168.1.58'],
+    up: ['192.168.1.57', '192.168.1.58'],
+    arp: { '192.168.1.57': MAC, '192.168.1.58': MAC },
+  });
+  await assert.rejects(printOnce(engine, printer), (e) => e instanceof PrinterUnreachableError);
+  assert.deepEqual(calls.written, []);
+  assert.equal(store.get().pairings[0].local.target.host, '192.168.1.23');
+  assert.equal(calls.reports.length, 0);
 });
 
 test('başarılı baskıdan sonra MAC öğrenilir (on dakikada bir)', async () => {
@@ -245,6 +296,38 @@ test('sürücü: bağlantı kurulamazsa PrinterUnreachableError, bağlandıktan 
       () => {},
       (e) => assert.equal(e instanceof PrinterUnreachableError, false),
     );
+  } finally {
+    server.close();
+  }
+});
+
+test('sürücü: doğrulama "başka cihaz" derse tek bayt yazılmaz; doğrulama hata verirse basılır', async () => {
+  const net = await import('node:net');
+  const { printOverNetwork } = await import('../dist/main/print/network-driver.js');
+  let received = 0;
+  const server = net.createServer((s) => {
+    s.on('data', (d) => { received += d.length; });
+    s.on('end', () => s.end());
+    s.on('error', () => {});
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const timings = { connectTimeoutMs: 1000, writeTimeoutMs: 1000, closeWaitMs: 2000 };
+  try {
+    await assert.rejects(
+      printOverNetwork('127.0.0.1', port, Buffer.from('FIS'), timings, async () => false),
+      (e) => e instanceof PrinterMismatchError && e instanceof PrinterUnreachableError,
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(received, 0, 'yanlış cihaza tek bayt gitmedi');
+
+    await printOverNetwork('127.0.0.1', port, Buffer.from('FIS'), timings, async () => { throw new Error('arp yok'); });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(received, 3, 'doğrulanamayınca baskı engellenmez');
+
+    await printOverNetwork('127.0.0.1', port, Buffer.from('FIS'), timings, async () => true);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(received, 6);
   } finally {
     server.close();
   }

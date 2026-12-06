@@ -55,6 +55,11 @@ export interface NetworkHooks {
   printed?(target: NetworkTarget): void;
   /** Ulaşılamayan hedefin yeni adresi; bulunamazsa null. */
   relocate?(target: NetworkTarget): Promise<string | null>;
+  /**
+   * Bağlandıktan sonra, yazmadan önce: adresteki cihaz bu yazıcı mı (MAC)?
+   * Yalnız MAC'i bilinen hedefte çağrılır; `false` → fiş gönderilmez, aranır.
+   */
+  verify?(target: NetworkTarget): Promise<boolean>;
   /** Testte sahte ağ. */
   send?: typeof printOverNetwork;
 }
@@ -165,11 +170,16 @@ export class PrintEngine {
    * Yalnız `PrinterUnreachableError` (bağlantı hiç kurulamadı → tek bayt gitmedi)
    * yazıcıyı MAC'iyle yeniden aramaya yol açar; bağlandıktan sonraki hata asla —
    * o zaman yeniden denemek fişi iki kez basardı. Bulursa TEK kez yeni adrese basar.
+   *
+   * MAC'i bilinen yazıcıda bağlantıdan sonra MAC karşılaştırılır: adreste başka
+   * bir cihaz varsa (IP takası) fiş oraya gitmez, yazıcı MAC'iyle aranır.
    */
   private async sendNetwork(target: NetworkTarget, bytes: Buffer): Promise<void> {
     const net = this.network.send ?? printOverNetwork;
+    const verify = this.network.verify;
+    const check = (t: NetworkTarget) => (t.mac && verify ? () => verify(t) : undefined);
     try {
-      await net(target.host, target.port, bytes);
+      await net(target.host, target.port, bytes, undefined, check(target));
     } catch (err) {
       if (!(err instanceof PrinterUnreachableError) || !target.mac || !this.network.relocate) throw err;
       let moved: string | null = null;
@@ -179,7 +189,7 @@ export class PrintEngine {
         log.warn('printer relocation failed', e);
       }
       if (!moved) throw err;
-      await net(moved, target.port, bytes);
+      await net(moved, target.port, bytes, undefined, check({ ...target, host: moved }));
       this.network.printed?.({ ...target, host: moved });
       return;
     }

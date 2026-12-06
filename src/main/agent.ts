@@ -85,6 +85,7 @@ export class Agent extends EventEmitter {
       {
         printed: (target) => this.relocator.learn(target),
         relocate: (target) => this.relocator.relocate(target),
+        verify: (target) => this.relocator.verify(target),
       },
     );
     this.queue = new JobQueue(this.config.dataDir(), (job) => this.engine.print(job));

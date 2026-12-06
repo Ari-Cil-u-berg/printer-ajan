@@ -96,6 +96,19 @@ export class PrinterRelocator {
   }
 
   /**
+   * Bağlandıktan sonra, fiş yazılmadan önce: adresteki cihaz bu yazıcı mı?
+   * Yalnız ARP başka bir MAC GÖSTERİRSE `false`; bilinmiyorsa (ARP boş/hata)
+   * baskı engellenmez. Bağlantı yeni kurulduğu için ARP kaydı tazedir.
+   */
+  async verify(target: NetworkTarget): Promise<boolean> {
+    if (!target.mac || !isPrivateIpv4(target.host)) return true;
+    const seen = await this.deps.lookupMac(target.host).catch(() => null);
+    if (!seen || seen === target.mac) return true;
+    log.warn('printer mac mismatch: another device at this address', { host: target.host });
+    return false;
+  }
+
+  /**
    * Ulaşılamayan yazıcının yeni adresi; bulunamazsa null. MAC başına 2 dakikada
    * bir tarar, eşzamanlı çağıranlar aynı taramayı bekler.
    */
@@ -130,14 +143,22 @@ export class PrinterRelocator {
       log.warn('printer relocation: scan failed', err);
       return null;
     }
-    let found: string | null = null;
+    // Hepsine bakılır: aynı MAC birden çok adreste görünüyorsa (MAC çeviren Wi-Fi
+    // tekrarlayıcısının arkasındaki cihazlar) hangisinin yazıcı olduğu bilinemez —
+    // yanlış cihaza basmaktansa taşımayız.
+    const matches: string[] = [];
     const queue = [...hosts];
     const worker = async () => {
-      for (let h = queue.shift(); h !== undefined && !found; h = queue.shift()) {
-        if ((await this.deps.lookupMac(h)) === mac) found = h;
+      for (let h = queue.shift(); h !== undefined; h = queue.shift()) {
+        if ((await this.deps.lookupMac(h)) === mac) matches.push(h);
       }
     };
     await Promise.all(Array.from({ length: 6 }, worker));
+    if (matches.length > 1) {
+      log.warn('printer relocation: same mac at several addresses, not moving', { count: matches.length });
+      return null;
+    }
+    const found = matches[0];
     if (!found) return null;
     this.lastRelocate.set(mac, { at: this.deps.now(), host: found });
     if (found !== target.host) this.apply(target, found, mac);
