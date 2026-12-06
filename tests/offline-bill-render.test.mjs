@@ -33,3 +33,27 @@ test('hesap fişi (BILL): başlık, satır tutarları ve toplamlar basılır; es
   ).toString('latin1');
   assert.doesNotMatch(order, /TOPLAM/);
 });
+
+test('çevrimdışı "TAŞINDI" fişi: başlık türün başlığının yerine, alt satır önceki masa', () => {
+  const moved = renderTicket(
+    {
+      kind: 'ORDER',
+      station: 'KITCHEN',
+      orderNo: 'Ç-4',
+      tableName: 'Masa 3',
+      createdAt: '2026-12-05T18:00:00.000Z',
+      items: [{ qty: 1, name: 'Tost' }],
+      heading: '*** TASINDI ***',
+      footer: 'Onceki masa: Masa 1',
+    },
+    printer,
+  ).toString('latin1');
+  assert.match(moved, /\*\*\* TASINDI \*\*\*/);
+  assert.doesNotMatch(moved, /SİPARİŞ|S.PAR.Ş/);
+  assert.match(moved, /Onceki masa: Masa 1/);
+  const plain = renderTicket(
+    { kind: 'ORDER', station: 'KITCHEN', orderNo: '5', createdAt: '2026-12-05T18:00:00.000Z', items: [{ qty: 1, name: 'Tost' }] },
+    printer,
+  ).toString('latin1');
+  assert.doesNotMatch(plain, /TASINDI/);
+});

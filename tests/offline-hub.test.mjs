@@ -16,8 +16,11 @@ import {
   HUB_KEY_B64,
   IDS,
   local,
+  MANAGER_PERMS,
+  ORDER_OPS_PERMS,
   sign,
   snapshot,
+  snapshotV2,
   WAITER_PERMS,
 } from './fixtures/offline.mjs';
 
@@ -29,7 +32,7 @@ const PAIRINGS = [
 ];
 
 /** Sahte bulut: yalnız dev-bar merkez; sync'e gelen işlemleri sırayla kaydeder. */
-function fakeCloud() {
+function fakeCloud(makeSnapshot = snapshot) {
   const cloud = { down: false, hubDevice: 'dev-bar', synced: [], batches: [], reject: new Set(), snapshotCalls: 0 };
   cloud.fetch = async (url, init) => {
     if (cloud.down) throw new TypeError('fetch failed');
@@ -39,7 +42,7 @@ function fakeCloud() {
     if (url.endsWith('/agent/offline/snapshot')) {
       cloud.snapshotCalls += 1;
       if (token !== `tok-${cloud.hubDevice}`) return json({ hub: false });
-      return json({ hub: true, notModified: false, snapshot: snapshot(), hubKey: HUB_KEY_B64, keyVersion: 1 });
+      return json({ hub: true, notModified: false, snapshot: makeSnapshot(), hubKey: HUB_KEY_B64, keyVersion: 1 });
     }
     if (url.endsWith('/agent/offline/sync')) {
       cloud.batches.push({ size: body.ops.length, final: body.final });
@@ -136,6 +139,8 @@ test('yerel merkez: güvenlik, kesinti, fiş, yoklama, yeniden başlatma, aktar�
     assert.equal(res.json.mode, 'online');
     assert.equal(res.json.branchId, 'b1');
     assert.equal(JSON.stringify(res.json).includes(HUB_KEY_B64), false);
+    // Eski bulut (görüntüde `features` yok): merkez v2 yayınlamaz, ekran v2 düğmesi göstermez.
+    assert.equal(res.json.features, undefined);
   });
 
   await t.test('güvenlik: Host, Origin, ön kontrol, zarf, izin, saat, tekrar, boyut', async () => {
@@ -281,4 +286,140 @@ test('yerel merkez: güvenlik, kesinti, fiş, yoklama, yeniden başlatma, aktar�
     const res = await raw(hub.port(), { method: 'GET', path: '/v1/ping' });
     assert.equal(res.status, 503);
   });
+});
+
+test('v2 merkez: ping yetenekleri yayınlar; TAŞINDI ve tek ürün iptal fişi yazıcının ayarına uyar', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-v2-'));
+  const cloud = fakeCloud(snapshotV2);
+  const jobs = [];
+  const hub = makeHub(cloud, dir, jobs);
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub');
+  const port = hub.port();
+  const boss = grant(IDS.manager, 'Mehmet D.', [...MANAGER_PERMS, ...ORDER_OPS_PERMS]);
+
+  const ping = await raw(port, { method: 'GET', path: '/v1/ping' });
+  assert.deepEqual(ping.json.features, ['ORDER_OPS', 'CHOICES']);
+  const state = await call(port, boss, '/v1/state', {});
+  assert.deepEqual(state.body.static.features, ['ORDER_OPS', 'CHOICES']);
+  assert.ok(state.body.static.pricing.optionGroups.length > 0);
+
+  cloud.down = true;
+  hub.setCloudConnected(false);
+  await waitFor(async () => (await raw(port, { method: 'GET', path: '/v1/ping' })).json.mode === 'offline');
+
+  const orderRef = local();
+  const latte = { itemRef: local(), productId: IDS.latte, qty: 2, unitPrice: '100.00' };
+  const tost = { itemRef: local(), productId: IDS.tost, qty: 2, unitPrice: '150.00' };
+  let res = await call(port, boss, '/v1/ops', {
+    ops: [
+      sign(boss, { ...base(IDS.manager), kind: 'OPEN_TABLE', orderRef, tableId: IDS.t1 }),
+      sign(boss, { ...base(IDS.manager), kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: 'snap-v2-0001', items: [latte, tost] }),
+    ],
+  });
+  assert.deepEqual(res.body.results.map((r) => r.status), ['applied', 'applied']);
+
+  // Bar yazıcısında TAŞINDI kapalı → yalnız mutfağa; son çareye de düşmez.
+  let before = jobs.length;
+  res = await call(port, boss, '/v1/ops', {
+    ops: [
+      sign(boss, {
+        ...base(IDS.manager),
+        kind: 'MOVE_ITEMS',
+        orderRef,
+        tableId: IDS.t3,
+        newOrderRef: local(),
+        items: [
+          { itemRef: latte.itemRef, qty: 1, newItemRef: local() },
+          { itemRef: tost.itemRef, qty: 1, newItemRef: local() },
+        ],
+      }),
+    ],
+  });
+  assert.equal(res.body.results[0].status, 'applied');
+  let printed = jobs.slice(before);
+  assert.deepEqual(printed.map((j) => j.route), ['dev-kitchen']);
+  assert.equal(printed[0].content.heading, '*** TAŞINDI ***');
+  assert.equal(printed[0].content.tableName, 'Masa 3');
+  assert.match(printed[0].content.footer, /^Önceki masa: Masa 1 · ÇEVRİMDIŞI/);
+  assert.equal(hub.status().unprintable, 0, 'ayarla kapatılan fiş "yazıcı yok" sayılmaz');
+
+  // Tek ürün iptali: barda kapalı (fiş yok), mutfakta açık.
+  before = jobs.length;
+  res = await call(port, boss, '/v1/ops', {
+    ops: [
+      sign(boss, { ...base(IDS.manager), kind: 'CANCEL_ITEM', orderRef, itemRef: latte.itemRef, reason: 'yanlış sipariş', wasPrepared: false }),
+      sign(boss, { ...base(IDS.manager), kind: 'CANCEL_ITEM', orderRef, itemRef: tost.itemRef, reason: 'yanlış sipariş', wasPrepared: false }),
+    ],
+  });
+  assert.deepEqual(res.body.results.map((r) => r.status), ['applied', 'applied']);
+  printed = jobs.slice(before);
+  assert.deepEqual(printed.map((j) => [j.route, j.content.kind]), [['dev-kitchen', 'CANCELLATION']]);
+  assert.equal(printed[0].content.heading, undefined);
+});
+
+test('v2 merkez: bozuk kayıt partiyi yarıda bırakmaz; ayarı kapalı başka bilgisayardaki yazıcının fişi son çareye düşmez', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ari-hub-v2b-'));
+  // Bar yazıcısı BAŞKA bilgisayarda ve TAŞINDI/iptal fişi kapalı.
+  const remoteBar = () => {
+    const s = snapshotV2();
+    s.printers = s.printers.map((row) => (row.deviceId === 'dev-bar' ? { ...row, deviceId: 'dev-remote' } : row));
+    return s;
+  };
+  const cloud = fakeCloud(remoteBar);
+  const jobs = [];
+  const hub = makeHub(cloud, dir, jobs);
+  await hub.start();
+  t.after(() => hub.stop());
+  await waitFor(() => hub.status().role === 'hub');
+  const port = hub.port();
+  const boss = grant(IDS.manager, 'Mehmet D.', [...MANAGER_PERMS, ...ORDER_OPS_PERMS]);
+
+  cloud.down = true;
+  hub.setCloudConnected(false);
+  await waitFor(async () => (await raw(port, { method: 'GET', path: '/v1/ping' })).json.mode === 'offline');
+
+  const orderRef = local();
+  const latte = { itemRef: local(), productId: IDS.latte, qty: 2, unitPrice: '100.00' };
+  // Geçerli işlem + bozuk kayıtlar (boş nesne, imzasız işlem, null): ilki uygulanır,
+  // bozuklar tek tek reddedilir, cevap döner ve uygulanan diske yazılır.
+  let res = await call(port, boss, '/v1/ops', {
+    ops: [
+      sign(boss, { ...base(IDS.manager), kind: 'OPEN_TABLE', orderRef, tableId: IDS.t1 }),
+      {},
+      { op: { kind: 'FIRE' } },
+      null,
+      sign(boss, { ...base(IDS.manager), kind: 'ADD_ITEMS', orderRef, sent: true, snapshotId: 'snap-v2-0001', items: [latte] }),
+    ],
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.results.map((r) => [r.status, r.code ?? null]), [
+    ['applied', null],
+    ['rejected', 'MAC_INVALID'],
+    ['rejected', 'MAC_INVALID'],
+    ['rejected', 'MAC_INVALID'],
+    ['applied', null],
+  ]);
+  // Sipariş fişi (ayar yok) yerel bar eşleşmesine son çareyle gider — çevrimdışı alışkanlık.
+  assert.deepEqual(jobs.map((j) => j.route), ['dev-bar']);
+
+  // TAŞINDI: istasyonun tek yazıcısında ayar kapalı → hiçbir yere basılmaz (son çare yok).
+  const before = jobs.length;
+  res = await call(port, boss, '/v1/ops', {
+    ops: [
+      sign(boss, {
+        ...base(IDS.manager),
+        kind: 'MOVE_ITEMS',
+        orderRef,
+        tableId: IDS.t3,
+        newOrderRef: local(),
+        items: [{ itemRef: latte.itemRef, qty: 1, newItemRef: local() }],
+      }),
+      sign(boss, { ...base(IDS.manager), kind: 'CANCEL_ITEM', orderRef, itemRef: latte.itemRef, reason: 'yanlış sipariş', wasPrepared: false }),
+    ],
+  });
+  assert.deepEqual(res.body.results.map((r) => r.status), ['applied', 'applied']);
+  assert.deepEqual(jobs.slice(before), [], 'TAŞINDI ve tek ürün iptal fişi basılmaz');
+  assert.equal(hub.status().unprintable, 0);
 });
