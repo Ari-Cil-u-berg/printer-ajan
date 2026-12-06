@@ -33,6 +33,7 @@ import {
   OFFLINE_SYNC_BATCH_MAX,
   type OfflineGrantClaims,
   type OfflineHubPing,
+  type OfflineManualResponse,
   type OfflinePinLoginResult,
   type OfflineSnapshot,
   type OfflineSyncResult,
@@ -87,6 +88,24 @@ export interface HubStatus {
   listening: boolean;
   addresses: string[];
   unprintable: number;
+  /** Elle internetsiz kip (§17): açıksa başlangıç ve açanın kısa adı. */
+  manual: { since: string; by: string | null } | null;
+  /** Bu şubede açılabilir mi (modül + Sahip izni; bulutun görüntüsünden). */
+  manualAllowed: boolean;
+  /** Bulut şu an yanıt veriyor mu (elle kipte "Şimdi yükle" için). */
+  cloudReachable: boolean;
+  /** Elle kipte kendiliğinden yükleme aralığı (dk); 0 = kapalı (bugün hep 0). */
+  autoUploadMinutes: number;
+  lastUploadAt: string | null;
+  /** Merkez rolü bırakılamadı çünkü aktarılmamış işlem var — sebep metni (yoksa null). */
+  held: string | null;
+}
+
+/** Ajan penceresine dönen sonuç; hata metni `Error.message` ile (IPC `guard`). */
+export interface ManualUploadResult {
+  sent: number;
+  left: number;
+  rejected: number;
 }
 
 const TIMINGS = {
@@ -99,6 +118,12 @@ const TIMINGS = {
   pollMaxMs: 25_000,
   /** Saat koruması: boştayken de en ileri saati ilerlet (istek gelmese bile). */
   clockTickMs: 60_000,
+  /** Elle kip açılınca bulutta yoldaki yazmalar bitsin, sonra adisyonlar alınır. */
+  manualSettleMs: 2_000,
+  /** Kullanıcının beklediği aktarım (Şimdi yükle, kip açma/kapama) en çok bu kadar bekler. */
+  userDrainMs: 60_000,
+  /** Merkez rolü bırakılırken bekleyen işlemler için tek sınırlı aktarım denemesi. */
+  resignDrainMs: 15_000,
 };
 
 const API_PREFIX = '/api/v1';
@@ -119,6 +144,9 @@ const CLOCK_FLOOR_STEP_MS = 10 * 60_000;
 export const OFFLINE_MAX_MS = 72 * 60 * 60_000;
 const MAX_OPS_PER_REQUEST = 20;
 const MAX_WAITERS = 40;
+const MANUAL_PIN = /^\d{4,8}$/;
+/** Otomatik yükleme aralığı bu sınırların dışındaysa yok sayılır (bulut değeri). */
+const AUTO_UPLOAD_MAX_MINUTES = 24 * 60;
 
 export class OfflineHub extends EventEmitter {
   private data: HubData | null;
@@ -132,7 +160,24 @@ export class OfflineHub extends EventEmitter {
   private offlineTimer: NodeJS.Timeout | null = null;
   private cloudDownSince: number | null = null;
   private refreshing: Promise<void> | null = null;
-  private draining = false;
+  private drainRun: Promise<void> | null = null;
+  /** Arka plan aktarımının son reddi (HTTP durumu); başarılı grupta ya da ağ hatasında silinir. */
+  private drainRefusal: number | null = null;
+  private readonly refusalWaiters = new Set<() => void>();
+  /** Başarılı gruplarla günlükten çıkan / reddedilen işlem sayacı (`uploadNow` farkını buradan alır). */
+  private ackedTotal = 0;
+  private rejectedTotal = 0;
+  /** Bekleyen işlem yüzünden merkez rolü bırakılamadıysa sebep (pencerede gösterilir). */
+  private held: string | null = null;
+  /**
+   * Elle kip: açma/kapatma sayacı. Bulut isteği sürerken başlamış bir görüntü
+   * çekimi eski durumu taşır — sayaç değiştiyse o görüntü uygulanmaz.
+   */
+  private manualEpoch = 0;
+  private manualBusy = false;
+  /** Sıradaki görüntü tam alınsın (`ifNoneMatch` yok) ve adisyonlar buluttan. */
+  private forceFull = false;
+  private lastUploadAt: number | null = null;
   private stopped = true;
   private unprintable = 0;
   private readonly waiters = new Set<() => void>();
@@ -150,7 +195,9 @@ export class OfflineHub extends EventEmitter {
       port: deps.port ?? OFFLINE_HUB_PORT,
       host: deps.host ?? '0.0.0.0',
       ping: () => this.ping(),
-      key: () => (this.data ? { key: Buffer.from(this.data.hubKey, 'base64url'), branchId: this.data.branchId } : null),
+      // Rol bırakılamadıysa (held: bulut artık merkez değil dedi, işlem bekliyor) cihazlara
+      // kapalı: yalnız aktarır, yeni yazma almaz — iki merkez olmasın.
+      key: () => (this.data && !this.held ? { key: Buffer.from(this.data.hubKey, 'base64url'), branchId: this.data.branchId } : null),
       posOrigin: deps.posOrigin,
       handle: (route, claims, body, signal) => this.handle(route, claims, body, signal),
       guard: () => this.clockGuard(),
@@ -199,11 +246,15 @@ export class OfflineHub extends EventEmitter {
     // Saat koruması: istek gelmese de geçen zaman kaydedilir — kesintide merkez
     // saatlerce boşta kalıp sonra saat geri alınırsa da yakalansın. Geri alınmış
     // saat en ileri saati düşürmez (yalnız ileri gider).
-    this.clockTimer = setInterval(() => this.advanceClockFloor(this.now()), this.timings.clockTickMs);
+    this.clockTimer = setInterval(() => {
+      this.advanceClockFloor(this.now());
+      this.autoUpload();
+    }, this.timings.clockTickMs);
     this.clockTimer.unref?.();
     // Ajan kesinti ortasında yeniden başladıysa kaldığı yerden devam: bekleyen
-    // işlem varsa önce buluta ulaşılıp ulaşılamadığı anlaşılsın.
-    if (this.data && this.data.log.length > 0 && this.data.mode === 'online') this.data.mode = 'offline';
+    // işlem varsa önce buluta ulaşılıp ulaşılamadığı anlaşılsın. Elle kip
+    // yeniden başlatmada sürer.
+    if (this.data && (this.data.manual || this.data.log.length > 0) && this.data.mode === 'online') this.data.mode = 'offline';
   }
 
   async stop(): Promise<void> {
@@ -244,6 +295,12 @@ export class OfflineHub extends EventEmitter {
       listening: this.server.listening,
       addresses: localAddresses(),
       unprintable: this.unprintable,
+      manual: this.data?.manual ? { since: this.data.manual.since, by: this.data.manual.by ?? null } : null,
+      manualAllowed: this.data?.snapshot?.manualAllowed === true,
+      cloudReachable: this.cloudDownSince === null,
+      autoUploadMinutes: this.autoUploadMinutes(),
+      lastUploadAt: this.lastUploadAt === null ? null : new Date(this.lastUploadAt).toISOString(),
+      held: this.held,
     };
   }
 
@@ -255,7 +312,7 @@ export class OfflineHub extends EventEmitter {
   // ── Bulut ─────────────────────────────────────────────────────────────────
 
   private ping(): OfflineHubPing | null {
-    if (!this.data) return null;
+    if (!this.data || this.held) return null;
     // v2: merkezin VE bulutun bildiği yetenekler; boşsa alan yok (eski ekran bugünkü gibi).
     const features = hubFeatures(this.data.snapshot);
     return {
@@ -267,6 +324,7 @@ export class OfflineHub extends EventEmitter {
       snapshotAt: this.data.snapshotAt,
       ...(features.length > 0 ? { features } : {}),
       hubCaps: [...OFFLINE_HUB_CAPS],
+      ...(this.data.manual ? { manual: true as const } : {}),
     };
   }
 
@@ -287,6 +345,7 @@ export class OfflineHub extends EventEmitter {
       ? [...pairings.filter((p) => p.deviceId === this.data?.hubDeviceId), ...pairings.filter((p) => p.deviceId !== this.data?.hubDeviceId)]
       : pairings;
     let anyAnswer = false;
+    const epoch = this.manualEpoch;
     for (const pairing of ordered) {
       const token = this.deps.token(pairing.deviceId);
       if (!token) continue;
@@ -300,13 +359,26 @@ export class OfflineHub extends EventEmitter {
       }>(token, '/agent/offline/snapshot', {
         addresses: localAddresses(),
         port: this.server.address() ?? OFFLINE_HUB_PORT,
-        ifNoneMatch: this.data?.hubDeviceId === pairing.deviceId && this.data.log.length === 0 ? this.data.snapshot?.snapshotId : undefined,
+        // Elle kipte adisyonlar buluttan alınmaz: bekleyen iş olsa da görüntü değişmediyse indirilmez.
+        ifNoneMatch:
+          !this.forceFull && this.data?.hubDeviceId === pairing.deviceId && (this.data.log.length === 0 || this.data.manual)
+            ? this.data.snapshot?.snapshotId
+            : undefined,
       });
+      if (epoch !== this.manualEpoch) {
+        // Elle kip bu çekim sürerken açıldı/kapandı: cevap eski durumu taşıyor.
+        this.nudge();
+        return;
+      }
       if (result.kind === 'network') {
         this.cloudFail();
         return;
       }
       anyAnswer = true;
+      // Elle kip görüntüyle uzlaştırılmadan önce: kip değişirse `cloudOk` yanlış moda geçirmesin.
+      if (result.kind === 'ok' && result.body.snapshot && this.data && this.data.hubDeviceId === pairing.deviceId) {
+        this.reconcileManual(result.body.snapshot);
+      }
       this.cloudOk();
       if (result.kind !== 'ok' || !result.body.hub || !result.body.hubKey || result.body.keyVersion === undefined) continue;
 
@@ -315,13 +387,18 @@ export class OfflineHub extends EventEmitter {
       const branchId = snapshot?.branch.id ?? this.data?.branchId;
       if (!branchId) continue;
       if (!this.data || this.data.branchId !== branchId || this.data.hubDeviceId !== pairing.deviceId) {
-        if (this.data && this.data.log.length > 0) log.warn('offline hub changed with pending ops', { pending: this.data.log.length });
+        // Eski merkezin aktarılmamış işlemleri varsa üzerine yazılmaz: önce sınırlı
+        // aktarım, yine kalırsa eski veri olduğu gibi durur (işlem asla silinmez).
+        if (this.data && this.data.log.length > 0 && !(await this.flushBeforeDrop('merkez değişti'))) continue;
         this.data = emptyHubData({ branchId, hubKey: body.hubKey!, keyVersion: body.keyVersion!, hubDeviceId: pairing.deviceId });
       }
+      this.held = null;
       this.data.hubKey = body.hubKey!;
       this.data.keyVersion = body.keyVersion!;
-      if (snapshot) acceptSnapshot(this.data, snapshot, new Date(this.now()));
-      else this.data.snapshotAt = new Date(this.now()).toISOString();
+      if (snapshot) {
+        acceptSnapshot(this.data, snapshot, new Date(this.now()), { keepOrders: !!this.data.manual && !this.forceFull });
+        this.forceFull = false;
+      } else this.data.snapshotAt = new Date(this.now()).toISOString();
       // Saat koruması: bilgisayarın saati ileri kalmış ve sonra düzeltilmişse
       // en ileri saat sunucu saatine çekilir (yoksa kesintide yanlışlıkla
       // "saat geri alındı" denirdi); sonra yerel saatle ilerler.
@@ -338,11 +415,34 @@ export class OfflineHub extends EventEmitter {
   /** Merkez değiliz (ya da artık değiliz): yerel veri gider (KVKK). */
   private async resign(reason: string): Promise<void> {
     if (!this.data) return;
+    // Elle kipte saatlerce aktarılmamış satış olması olağandır; eşleşme kalkınca ya da
+    // merkez başka bilgisayara geçince sessizce silmek satış kaybettirir. Önce eldeki
+    // belirteçle tek sınırlı aktarım; yine de işlem kalırsa dosya SİLİNMEZ, rol
+    // olduğu gibi tutulur ve pencerede "bekleyen işlemler var" görünür. Sonraki her
+    // tazelemede yeniden denenir; aktarılınca ya da bulut yine merkez seçince biter.
+    if (this.data.log.length > 0 && !(await this.flushBeforeDrop(reason))) return;
+    if (!this.data) return;
     log.info('offline hub role dropped', { reason, pending: this.data.log.length });
+    this.held = null;
     this.data = null;
     this.store.wipe();
     this.wake();
     this.emit('changed');
+  }
+
+  /** Aktarılmamış işlem varken veri silinecekse: tek sınırlı deneme. true = günlük boş, silinebilir. */
+  private async flushBeforeDrop(reason: string): Promise<boolean> {
+    try {
+      await this.drainBounded(this.timings.resignDrainMs);
+    } catch {
+      // Aşağıda günlük kontrol edilir.
+    }
+    const pending = this.data?.log.length ?? 0;
+    if (pending === 0) return true;
+    this.held = `${pending} bekleyen işlem var — bu bilgisayarda saklanıyor (${reason}); aktarılana kadar silinmez`;
+    log.warn('offline hub drop blocked by pending ops', { reason, pending });
+    this.emit('changed');
+    return false;
   }
 
   private cloudOk(): void {
@@ -352,6 +452,12 @@ export class OfflineHub extends EventEmitter {
     if (this.probeTimer) clearInterval(this.probeTimer);
     this.probeTimer = null;
     if (!this.data) return;
+    // Elle kip: bulut yanıt verse de yerel çalışma sürer; aktarım yalnız düğmeyle
+    // (ya da açılırsa otomatik yüklemeyle).
+    if (this.data.manual) {
+      this.setMode('offline');
+      return;
+    }
     if (this.data.mode === 'offline' || (this.data.mode === 'online' && this.data.log.length > 0)) {
       this.setMode(this.data.log.length > 0 ? 'draining' : 'online');
     }
@@ -382,50 +488,272 @@ export class OfflineHub extends EventEmitter {
     this.persist();
   }
 
-  /** Günlüğü sırayla aktar; yeni işlem gelirse kuyruğun sonuna eklenir. */
-  private async drain(): Promise<void> {
-    if (this.draining || !this.data) return;
-    this.draining = true;
+  /** Günlüğü sırayla aktar; yeni işlem gelirse kuyruğun sonuna eklenir. Aynı anda tek aktarım. */
+  private drain(): Promise<void> {
+    if (this.drainRun) return this.drainRun;
+    if (!this.data) return Promise.resolve();
+    this.drainRun = this.doDrain().finally(() => {
+      this.drainRun = null;
+    });
+    return this.drainRun;
+  }
+
+  /**
+   * Kullanıcının beklediği aktarım: ortak `drainRun` sözüne yarış açılır (ikinci
+   * aktarım başlatılmaz). Süre dolarsa ya da bulut açıkça reddederse hata fırlatır;
+   * arka plan aktarımı denemeye devam edebilir, yalnız bekleyen eylem döner.
+   */
+  private async drainBounded(maxMs: number): Promise<void> {
+    if (!this.data || this.data.log.length === 0) return;
+    this.drainRefusal = null;
+    let timer: NodeJS.Timeout | undefined;
+    let wake: (() => void) | undefined;
+    const outcome = new Promise<'timeout' | 'refused'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), maxMs);
+      wake = () => resolve('refused');
+      this.refusalWaiters.add(wake);
+    });
     try {
-      while (this.data && this.data.log.length > 0 && !this.stopped) {
-        const data = this.data;
-        const token = this.deps.token(data.hubDeviceId);
-        if (!token) return;
-        const batch = data.log.slice(0, OFFLINE_SYNC_BATCH_MAX);
-        const final = data.log.length <= OFFLINE_SYNC_BATCH_MAX;
-        this.store.flush();
-        const result = await this.call<{ results: OfflineSyncResult[] }>(token, '/agent/offline/sync', {
-          // Ücret: her işlem kendi damgasını taşır (`feeSnapshotId`), bulut onunla hesaplar.
-          ops: batch,
-          final,
-        });
-        if (result.kind === 'network') {
-          this.cloudFail();
-          return;
-        }
-        if (result.kind === 'busy') {
-          await delay(this.timings.busyRetryMs);
-          continue;
-        }
-        if (result.kind !== 'ok') {
-          log.warn('offline sync refused', { status: result.status });
-          await delay(this.timings.errorRetryMs);
-          if (result.status === 403) return void (await this.refresh());
-          continue;
-        }
-        const outcome = acknowledge(data, result.body.results, new Date(this.now()));
-        log.info('offline sync batch', { sent: batch.length, ...outcome, left: data.log.length });
-        data.seq += 1;
-        this.persist({ durable: true });
-      }
-      if (this.data && this.data.log.length === 0) {
-        this.setMode('online');
-        // Bulut artık doğru: adisyonları oradan tazele.
-        await this.refresh();
+      const result = await Promise.race([this.drain().then(() => 'done' as const), outcome]);
+      if (result === 'timeout') throw new Error(`Bulut ${Math.round(maxMs / 1000)} sn içinde yanıt vermedi — işlemler bu bilgisayarda duruyor`);
+      if (result === 'refused') {
+        throw new Error(`Bulut yüklemeyi kabul etmedi (HTTP ${this.drainRefusal ?? '?'}) — işlemler bu bilgisayarda duruyor, sonra yine deneyin`);
       }
     } finally {
-      this.draining = false;
+      if (timer) clearTimeout(timer);
+      if (wake) this.refusalWaiters.delete(wake);
     }
+  }
+
+  private async doDrain(): Promise<void> {
+    while (this.data && this.data.log.length > 0 && !this.stopped) {
+      const data = this.data;
+      const token = this.deps.token(data.hubDeviceId);
+      if (!token) return;
+      const batch = data.log.slice(0, OFFLINE_SYNC_BATCH_MAX);
+      const final = data.log.length <= OFFLINE_SYNC_BATCH_MAX;
+      this.store.flush();
+      const result = await this.call<{ results: OfflineSyncResult[] }>(token, '/agent/offline/sync', {
+        // Ücret: her işlem kendi damgasını taşır (`feeSnapshotId`), bulut onunla hesaplar.
+        ops: batch,
+        final,
+      });
+      if (result.kind === 'network') {
+        this.drainRefusal = null;
+        this.cloudFail();
+        return;
+      }
+      if (result.kind === 'busy') {
+        // Bulut meşgul: arka planda dener; bekleyen eylem süre sınırıyla döner.
+        await delay(this.timings.busyRetryMs);
+        continue;
+      }
+      if (result.kind !== 'ok') {
+        log.warn('offline sync refused', { status: result.status });
+        this.drainRefusal = result.status;
+        for (const wake of [...this.refusalWaiters]) wake();
+        // 403: bu ajan artık merkez değil — beklemeden görüntüyü sor (dönüşte
+        // `resign` bu aktarımı beklerse çıkmaz sarmal olmasın diye `await` yok).
+        if (result.status === 403) return void this.refresh();
+        await delay(this.timings.errorRetryMs);
+        continue;
+      }
+      this.drainRefusal = null;
+      // Bulut yanıt verdi: eski "ulaşılamıyor" bayrağı otomatik yüklemeyi / Şimdi yükle'yi bloklamasın.
+      this.cloudDownSince = null;
+      const outcome = acknowledge(data, result.body.results, new Date(this.now()));
+      this.ackedTotal += outcome.removed;
+      this.rejectedTotal += outcome.rejected;
+      log.info('offline sync batch', { sent: batch.length, ...outcome, left: data.log.length });
+      data.seq += 1;
+      this.lastUploadAt = this.now();
+      this.persist({ durable: true });
+    }
+    // Elle kipte aktarım kipi bitirmez: adisyonlar merkezde kalır (§17.3).
+    if (this.data && this.data.log.length === 0 && !this.data.manual) {
+      this.setMode('online');
+      // Bulut artık doğru: adisyonları oradan tazele.
+      await this.refresh();
+    }
+  }
+
+  // ── Elle internetsiz kip (§17) ────────────────────────────────────────────
+
+  /**
+   * Görüntüdeki kip bilgisiyle merkezin durumunu eşitle (`cloudOk`tan ÖNCE):
+   *   - merkez kipte, bulut değil → Sahip buluttan kapattı / izin kalktı / modül
+   *     düştü: bugünkü kesinti dönüşü (bekleyen varsa aktar, sonra buluta);
+   *   - bulut kipte, merkez değil → ajan yeniden kuruldu ya da açılış anı:
+   *     kipi benimse, adisyonlar bu görüntüden (bekleyen yoksa).
+   */
+  private reconcileManual(snapshot: OfflineSnapshot): void {
+    const data = this.data;
+    if (!data) return;
+    const cloud = snapshot.manual && typeof snapshot.manual.since === 'string' ? snapshot.manual : null;
+    if (data.manual && !cloud) {
+      log.info('offline manual mode ended by cloud', { pending: data.log.length });
+      delete data.manual;
+      this.forceFull = true;
+      // `cloudOk` dönüşü yapar: bekleyen varsa `draining`, yoksa `online`.
+      return;
+    }
+    if (!data.manual && cloud) {
+      log.info('offline manual mode adopted from cloud');
+      data.manual = { since: cloud.since };
+      this.forceFull = true;
+      this.setMode('offline');
+    }
+  }
+
+  private autoUploadMinutes(): number {
+    const raw = this.data?.snapshot?.manualAutoUploadMinutes;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 && raw <= AUTO_UPLOAD_MAX_MINUTES ? raw : 0;
+  }
+
+  /**
+   * HAZIR ama KAPALI (kullanıcı kararı 06.12.2026): bulut görüntüde
+   * `manualAutoUploadMinutes` gönderirse elle kipte, internet varken o aralıkla
+   * bekleyenleri yükler. Bugün bulut göndermiyor → yalnız "Şimdi yükle".
+   */
+  private autoUpload(): void {
+    const data = this.data;
+    const minutes = this.autoUploadMinutes();
+    if (!data?.manual || minutes === 0 || data.log.length === 0 || this.cloudDownSince !== null || this.drainRun) return;
+    const last = this.lastUploadAt ?? Date.parse(data.manual.since);
+    if (Number.isFinite(last) && this.now() - last < minutes * 60_000) return;
+    log.info('offline manual auto upload', { pending: data.log.length });
+    void this.drain();
+  }
+
+  /**
+   * "İnternetsiz çalış" (Sahip/Müdür PIN'i). PIN'i ve paketi bulut denetler.
+   * Bulut işaretleyince yoldaki yazmalar biter, adisyonların son hâli alınır
+   * ve merkez `offline`a geçer — cihazlar `ping.manual` görüp buraya gelir.
+   */
+  async manualOn(pin: string): Promise<OfflineManualResponse> {
+    if (!this.data) throw new Error('Bu bilgisayar şubenin kesinti merkezi değil');
+    if (this.data.manual) return { since: this.data.manual.since, by: this.data.manual.by ?? '' };
+    return this.manualTask(async () => {
+      if (this.data && this.data.log.length > 0) {
+        // Önceki kesintiden kalan iş önce buluta: adisyonlar buluttan doğru gelsin.
+        await this.drainBounded(this.timings.userDrainMs);
+        if (this.data && this.data.log.length > 0) {
+          throw new Error(`${this.data.log.length} bekleyen işlem henüz aktarılamadı — internet gelince tekrar deneyin`);
+        }
+      }
+      this.manualEpoch += 1;
+      await this.refreshing;
+      const answer = await this.manualRequest(true, pin);
+      this.manualEpoch += 1;
+      if (!answer.since) throw new Error('Bulut kipi açmadı — tekrar deneyin');
+      log.info('offline manual mode on', { since: answer.since });
+      await delay(this.timings.manualSettleMs);
+      await this.refreshing;
+      this.forceFull = true;
+      await this.refresh();
+      const data = this.data as HubData | null;
+      if (!data) throw new Error('Bu bilgisayar şubenin kesinti merkezi değil');
+      if (!data.manual) {
+        // Görüntü alınamadı: bulut kipte, merkez birazdan benimser (ya da kesinti kipine geçer).
+        this.nudge();
+        throw new Error('Kip açıldı ama şubenin verisi henüz alınamadı — birkaç saniye içinde kendiliğinden geçer');
+      }
+      data.manual.by = answer.by;
+      this.persist({ durable: true });
+      return answer;
+    });
+  }
+
+  /**
+   * "İnternete dön" (PIN). Bulut kipi kaldırır; bekleyen iş varsa bugünkü dönüş
+   * (`draining` → aktarım → `online`), yoksa hemen `online` ve adisyonlar buluttan.
+   */
+  async manualOff(pin: string): Promise<OfflineManualResponse> {
+    if (!this.data) throw new Error('Bu bilgisayar şubenin kesinti merkezi değil');
+    return this.manualTask(async () => {
+      this.manualEpoch += 1;
+      await this.refreshing;
+      const answer = await this.manualRequest(false, pin);
+      this.manualEpoch += 1;
+      const data = this.data as HubData | null;
+      if (!data) return answer;
+      log.info('offline manual mode off', { pending: data.log.length });
+      delete data.manual;
+      this.forceFull = true;
+      this.setMode(data.log.length > 0 ? 'draining' : 'online');
+      this.persist({ durable: true });
+      if (data.log.length > 0) void this.drain();
+      else void this.refresh();
+      return answer;
+    });
+  }
+
+  /** "Şimdi yükle": bekleyen her şey buluta; elle kip sürer. */
+  async uploadNow(): Promise<ManualUploadResult> {
+    const data = this.data;
+    if (!data) throw new Error('Bu bilgisayar şubenin kesinti merkezi değil');
+    if (data.log.length === 0) return { sent: 0, left: 0, rejected: 0 };
+    // Sayım gerçek aktarım sonuçlarından: yükleme sırasında gelen yeni işlemler `sent`i bozmaz.
+    const ackedBefore = this.ackedTotal;
+    const rejectedBefore = this.rejectedTotal;
+    await this.drainBounded(this.timings.userDrainMs);
+    const left = this.data?.log.length ?? 0;
+    if (left > 0 && this.cloudDownSince !== null) {
+      throw new Error(`Buluta ulaşılamadı — ${left} işlem bekliyor, internet gelince tekrar deneyin`);
+    }
+    return { sent: Math.max(0, this.ackedTotal - ackedBefore), left, rejected: this.rejectedTotal - rejectedBefore };
+  }
+
+  private async manualTask<T>(task: () => Promise<T>): Promise<T> {
+    if (this.manualBusy) throw new Error('Önceki işlem sürüyor — birazdan tekrar deneyin');
+    this.manualBusy = true;
+    try {
+      return await task();
+    } finally {
+      this.manualBusy = false;
+      this.emit('changed');
+    }
+  }
+
+  /** `POST /agent/offline/manual`. Hata metni bulutun Türkçe iletisi (kısaltılmış). */
+  private async manualRequest(on: boolean, pin: string): Promise<OfflineManualResponse> {
+    if (typeof pin !== 'string' || !MANUAL_PIN.test(pin)) throw new Error('PIN 4–8 rakam olmalı');
+    const data = this.data;
+    if (!data) throw new Error('Bu bilgisayar şubenin kesinti merkezi değil');
+    const token = this.deps.token(data.hubDeviceId);
+    if (!token) throw new Error('Merkez eşleşmesi bulunamadı — ajanı yeniden eşleştirin');
+    const fetchImpl = this.deps.fetchImpl ?? fetch;
+    let res: Response;
+    try {
+      res = await fetchImpl(`${this.deps.apiBaseUrl().replace(/\/$/, '')}${API_PREFIX}/agent/offline/manual`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ on, pin }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      // İstek bulutta işlenmiş olabilir (yanıt kaybolduysa): görüntü hemen uzlaşsın.
+      this.nudge();
+      throw new Error('Buluta ulaşılamadı — durum belirsiz, birkaç saniye sonra pencereye bakın');
+    }
+    let json: unknown = null;
+    try {
+      json = await res.json();
+    } catch {
+      json = null;
+    }
+    if (res.ok) {
+      const body = ((json as { data?: unknown } | null)?.data ?? json) as Partial<OfflineManualResponse> | null;
+      return {
+        since: typeof body?.since === 'string' ? body.since : null,
+        by: typeof body?.by === 'string' ? body.by.slice(0, 60) : '',
+      };
+    }
+    const message = (json as { error?: { message?: unknown } } | null)?.error?.message;
+    const text = typeof message === 'string' && message.length > 0 ? message.slice(0, 200) : null;
+    if (res.status === 402) throw new Error('Elle internetsiz kip paketinizde yok (Yönetim → Abonelik)');
+    if (res.status >= 500) throw new Error('Bulut şu an yanıt veremedi — birazdan tekrar deneyin');
+    throw new Error(text ?? `İstek reddedildi (HTTP ${res.status})`);
   }
 
   private async call<T>(

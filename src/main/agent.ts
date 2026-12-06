@@ -24,7 +24,11 @@ import { BridgeLink, pairBridge } from './bridge/bridge-link';
 import { OkcManager } from './okc/okc';
 import { OfflineHub } from './offline/hub';
 import type { HubCipher } from './offline/hub-store';
+import { AddressReporter } from './print/address-reporter';
+import { lookupMac } from './print/arp';
 import { PrintEngine } from './print/engine';
+import { scanNetworkPrinters } from './print/printer-registry';
+import { PrinterRelocator } from './print/relocator';
 import { printLabelViaDriver, renderLabelBitmap } from './print/label/render';
 import { JobQueue } from './queue';
 
@@ -36,6 +40,8 @@ export class Agent extends EventEmitter {
   readonly config: ConfigStore;
   private readonly queue: JobQueue;
   private readonly engine: PrintEngine;
+  private readonly relocator: PrinterRelocator;
+  private readonly addressReporter: AddressReporter;
   /** One socket per printer pairing, keyed by its deviceId. */
   private readonly connections = new Map<string, ConnectionManager>();
   private readonly connectionStates = new Map<string, ConnectionState>();
@@ -53,10 +59,35 @@ export class Agent extends EventEmitter {
   constructor(private readonly appVersion: string) {
     super();
     this.config = new ConfigStore();
-    this.engine = new PrintEngine((job) => this.printerFor(job), {
-      bitmap: renderLabelBitmap,
-      printViaDriver: printLabelViaDriver,
+    this.addressReporter = new AddressReporter({
+      apiBaseUrl: () => this.config.get().apiBaseUrl,
+      token: (deviceId) => this.config.getToken(deviceId),
+      config: this.config,
     });
+    // Yazıcı IP'si değişirse (modem yeniden başladı) MAC'ten yeniden bulur.
+    this.relocator = new PrinterRelocator({
+      scan: async (port) => (await scanNetworkPrinters(port)).flatMap((d) => (d.host ? [d.host] : [])),
+      lookupMac: (host) => lookupMac(host),
+      now: () => Date.now(),
+      config: this.config,
+      report: (deviceId, report) => void this.addressReporter.report(deviceId, report),
+      changed: () => {
+        this.emitStatus();
+        void this.refreshPrinterHealth();
+      },
+    });
+    this.engine = new PrintEngine(
+      (job) => this.printerFor(job),
+      {
+        bitmap: renderLabelBitmap,
+        printViaDriver: printLabelViaDriver,
+      },
+      {
+        printed: (target) => this.relocator.learn(target),
+        relocate: (target) => this.relocator.relocate(target),
+        verify: (target) => this.relocator.verify(target),
+      },
+    );
     this.queue = new JobQueue(this.config.dataDir(), (job) => this.engine.print(job));
     this.okc = new OkcManager(this.config.dataDir(), this.config.get().okc, (okc) =>
       this.config.update({ okc }),
@@ -132,6 +163,21 @@ export class Agent extends EventEmitter {
     this.offlineHub.on('changed', () => this.emitStatus());
   }
 
+  /** Elle internetsiz kip (§17) — ajan penceresinin düğmeleri. */
+  async offlineManual(on: boolean, pin: string): Promise<StatusSnapshot> {
+    const hub = this.offlineHub;
+    if (!hub) throw new Error('Kesinti merkezi bu bilgisayarda açık değil');
+    if (on) await hub.manualOn(pin);
+    else await hub.manualOff(pin);
+    return this.status();
+  }
+
+  async offlineUpload(): Promise<{ sent: number; left: number; rejected: number }> {
+    const hub = this.offlineHub;
+    if (!hub) throw new Error('Kesinti merkezi bu bilgisayarda açık değil');
+    return hub.uploadNow();
+  }
+
   stop(): void {
     void this.offlineHub?.stop();
     this.queue.stop();
@@ -183,7 +229,10 @@ export class Agent extends EventEmitter {
       this.lastJob = { jobId: job.jobId, station: job.station, status: 'Kuyrukta', at: new Date().toISOString() };
       this.queue.enqueue(routed);
     });
-    conn.on('connected', () => this.queue.pumpAll());
+    conn.on('connected', () => {
+      this.queue.pumpAll();
+      void this.addressReporter.flush(pairing.deviceId);
+    });
     conn.on('unauthorized', () => {
       // Revoked from the panel: this printer only. The others keep printing.
       log.warn('token rejected — removing pairing', { printer: pairing.printerName });
@@ -206,6 +255,8 @@ export class Agent extends EventEmitter {
         const token = this.config.getToken(pairing.deviceId);
         if (token) void heartbeat(cfg.apiBaseUrl, token, this.appVersion);
       }
+      // Buluta gidemeyen yazıcı adresi değişiklikleri varsa yeniden dene.
+      void this.addressReporter.flushAll();
     }, HEARTBEAT_INTERVAL_MS);
   }
 
@@ -306,10 +357,10 @@ export class Agent extends EventEmitter {
   setPairingPrinter(deviceId: string, printer: PrinterConfig | undefined): AgentConfig {
     const pairings = this.config.get().pairings.map((p) => {
       if (p.deviceId !== deviceId) return p;
-      const { local: _old, ...rest } = p;
+      const { local: old, ...rest } = p;
       // Choosing a printer for a migrated pairing moves it onto the new model.
       const { legacyStationMap: _legacy, ...modern } = rest;
-      return printer ? { ...modern, local: printer } : rest;
+      return printer ? { ...modern, local: this.carryMac(old, printer) } : rest;
     });
     const cfg = this.config.update({ pairings });
     void this.refreshPrinterHealth();
@@ -317,10 +368,25 @@ export class Agent extends EventEmitter {
     return cfg;
   }
 
+  /**
+   * Elle kaydedilen yazıcı: MAC yalnız host+port DEĞİŞMEDİYSE korunur. Değiştiyse
+   * düşer — yoksa yeniden arama eski yazıcıyı "bulabilirdi".
+   */
+  private carryMac(old: PrinterConfig | undefined, next: PrinterConfig): PrinterConfig {
+    const a = old?.target;
+    const b = next.target;
+    if (b.kind !== 'network') return next;
+    const { mac: _drop, ...bare } = b;
+    if (a?.kind === 'network' && a.mac && a.host === b.host && a.port === b.port) {
+      return { ...next, target: { ...bare, mac: a.mac } };
+    }
+    return { ...next, target: bare };
+  }
+
   /** Station map — only a pairing migrated from ≤0.3.21 still reads it. */
   setPrinter(station: Station, printer: PrinterConfig | undefined): AgentConfig {
     const printers = { ...this.config.get().printers };
-    if (printer) printers[station] = printer;
+    if (printer) printers[station] = this.carryMac(printers[station], printer);
     else delete printers[station];
     const cfg = this.config.update({ printers });
     void this.refreshPrinterHealth();

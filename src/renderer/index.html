@@ -171,6 +171,30 @@
                 <dt>Son veri</dt><dd id="offlineSnapshot">—</dd>
                 <dt>Adres</dt><dd id="offlineAddress" class="mono">—</dd>
               </dl>
+
+              <!--
+                ELLE İNTERNETSİZ KİP (06.12.2026): yalnız modül pakette ve Sahip
+                izin verdiyse görünür (menü = paket içeriği). PIN'i bulut doğrular.
+              -->
+              <div id="offlineManualBox" class="manual-box hidden">
+                <h3 class="manual-title">Elle internetsiz kip</h3>
+                <p class="help" id="offlineManualHelp">İnternet yavaşsa şube bu bilgisayarla çalışabilir: kasa ve garson telefonları siparişleri buraya yazar, <b>Şimdi yükle</b>'ye bastıkça buluta gider. Sahip ya da Müdür PIN'i gerekir.</p>
+                <dl class="kv hidden" id="offlineManualInfo">
+                  <dt>Açan</dt><dd id="offlineManualBy">—</dd>
+                  <dt>Son yükleme</dt><dd id="offlineLastUpload">—</dd>
+                  <dt>Otomatik yükleme</dt><dd id="offlineAutoUpload">Kapalı — Şimdi yükle'ye basın</dd>
+                </dl>
+                <p class="help warnline hidden" id="offlineManualWarn">Yemeksepeti, Trendyol Go, Migros ve telefon siparişleri bulutta alınmaya devam eder ama bu sürede kasada <b>görünmez</b>. Yazarkasa entegrasyonu çalışmaz — satışı yazarkasaya elle girin. Yüklenmemiş işlemler yalnız bu bilgisayarda durur: gün içinde <b>Şimdi yükle</b>'ye basın.</p>
+                <div class="row" id="offlineUploadRow">
+                  <button id="offlineUploadBtn" class="primary hidden">Şimdi yükle</button>
+                </div>
+                <div class="row">
+                  <input id="offlinePin" type="password" inputmode="numeric" maxlength="8" placeholder="Sahip/Müdür PIN" autocomplete="off" spellcheck="false" />
+                  <button id="offlineManualOnBtn" class="primary">İnternetsiz çalış</button>
+                  <button id="offlineManualOffBtn" class="ghost hidden">İnternete dön</button>
+                </div>
+                <p class="msg" id="offlineMsg" role="status"></p>
+              </div>
             </section>
 
             <section class="card">

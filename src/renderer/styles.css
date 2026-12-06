@@ -226,6 +226,13 @@ main { padding: 20px 24px 36px; overflow-y: auto; }
 }
 .card h2 { font-size: 13px; margin: 0 0 10px; font-weight: 650; letter-spacing: 0.01em; }
 .help { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+/* Elle internetsiz kip kutusu (merkez kartında). */
+.manual-box { border-top: 1px solid var(--line, rgba(127, 127, 127, 0.25)); margin-top: 14px; padding-top: 12px; }
+.manual-title { font-size: 14px; margin: 0 0 6px; }
+.help.warnline { color: var(--warn); }
+/* PIN: buton boyunda, rakamlar seçilir; ortak input kuralından genişlik alır. */
+#offlinePin { width: 160px; max-width: 160px; letter-spacing: 0.12em; }
+#offlinePin::placeholder { letter-spacing: normal; }
 .spool-hint { color: var(--warn); margin-top: 10px; line-height: 1.45; }
 
 .warnbox { border-color: var(--warn); }
@@ -303,7 +310,7 @@ button.in-input:disabled { opacity: 0.5; cursor: default; }
 
 /* ── form ──────────────────────────────────────────────────────────────── */
 
-input[type="text"], input[type="number"], select {
+input[type="text"], input[type="number"], input[type="password"], select {
   padding: 7px 10px;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-sm);

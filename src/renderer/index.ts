@@ -11,7 +11,7 @@ type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 interface LogEntry { id: number; at: string; level: LogLevel; message: string }
 
-interface PrinterTargetNet { kind: 'network'; host: string; port: number }
+interface PrinterTargetNet { kind: 'network'; host: string; port: number; mac?: string }
 interface PrinterTargetSpool { kind: 'spooler'; printerName: string }
 interface PrinterConfig {
   target: PrinterTargetNet | PrinterTargetSpool;
@@ -75,6 +75,7 @@ interface PairingView {
   pairedAt: string;
   local?: PrinterConfig;
   legacyStationMap?: boolean;
+  relocation?: { from: string; to: string; at: string };
   connection: ConnState;
   health?: { ok: boolean; checkedAt: string; error?: string };
 }
@@ -109,6 +110,12 @@ interface StatusSnapshot {
     listening: boolean;
     addresses: string[];
     unprintable: number;
+    manual: { since: string; by: string | null } | null;
+    manualAllowed: boolean;
+    cloudReachable: boolean;
+    autoUploadMinutes: number;
+    lastUploadAt: string | null;
+    held?: string | null;
   };
 }
 
@@ -218,6 +225,8 @@ interface AgentBridge {
   /** Cihaza hangi kimlik başlıklarını istediğini sorar. Salt okunur. */
   diagnoseOkc(): Promise<Result<OkcDiagnostics>>;
   pairBridge(code: string): Promise<Result<StatusSnapshot>>;
+  offlineManual(on: boolean, pin: string): Promise<Result<StatusSnapshot>>;
+  offlineUpload(): Promise<Result<{ sent: number; left: number; rejected: number }>>;
   unpairBridge(): Promise<Result<StatusSnapshot>>;
   setAutostart(enabled: boolean): Promise<Result<StatusSnapshot>>;
   setDeviceName(name: string): Promise<Result<StatusSnapshot>>;
@@ -728,6 +737,70 @@ $('bridgeCode').addEventListener('keydown', (e) => {
   if ((e as KeyboardEvent).key === 'Enter') $('bridgePairBtn').click()
 })
 
+// --- elle internetsiz kip (§17) ---------------------------------------------
+// PIN kutusu her denemeden sonra boşaltılır; değer hiçbir yerde saklanmaz.
+
+/** Üç elle-kip düğmesi tek bayrakla kilitlenir: biri sürerken diğeri (ya da aynısı) tıklanamaz. */
+let offlineBusy = false;
+const offlineButtons = () => ['offlineManualOnBtn', 'offlineManualOffBtn', 'offlineUploadBtn'].map((id) => $<HTMLButtonElement>(id));
+
+async function withOfflineBusy(task: () => Promise<void>): Promise<void> {
+  if (offlineBusy) return;
+  offlineBusy = true;
+  offlineButtons().forEach((btn) => (btn.disabled = true));
+  try {
+    await task();
+  } finally {
+    offlineBusy = false;
+    offlineButtons().forEach((btn) => (btn.disabled = false));
+  }
+}
+
+async function switchOfflineManual(on: boolean): Promise<void> {
+  if (offlineBusy) return;
+  const input = $<HTMLInputElement>('offlinePin');
+  const pin = input.value.trim();
+  if (!/^\d{4,8}$/.test(pin)) return setMsg($('offlineMsg'), 'Sahip ya da Müdür PIN\'ini girin (4 rakam).', 'bad');
+  await withOfflineBusy(async () => {
+    setMsg($('offlineMsg'), on ? 'Açılıyor — şubenin son hâli alınıyor…' : 'Kapatılıyor…');
+    const res = await bridge.offlineManual(on, pin);
+    input.value = '';
+    if (!res.ok) return setMsg($('offlineMsg'), res.error, 'bad');
+    setMsg(
+      $('offlineMsg'),
+      on
+        ? 'Elle internetsiz kip açık. Kasa ve telefonlar birkaç saniye içinde bu bilgisayara geçer.'
+        : res.data.offline && res.data.offline.pending > 0
+          ? 'İnternete dönülüyor — bekleyen işlemler aktarılıyor.'
+          : 'İnternete dönüldü. Kasa ve telefonlar buluta geçiyor.',
+      'ok',
+    );
+    render(res.data);
+  });
+}
+
+$('offlineManualOnBtn').addEventListener('click', () => void switchOfflineManual(true));
+$('offlineManualOffBtn').addEventListener('click', () => void switchOfflineManual(false));
+$('offlinePin').addEventListener('keydown', (e) => {
+  if ((e as KeyboardEvent).key !== 'Enter') return;
+  const offVisible = !$('offlineManualOffBtn').classList.contains('hidden');
+  $(offVisible ? 'offlineManualOffBtn' : 'offlineManualOnBtn').click();
+});
+
+$('offlineUploadBtn').addEventListener('click', () =>
+  void withOfflineBusy(async () => {
+    setMsg($('offlineMsg'), 'Yükleniyor…');
+    const res = await bridge.offlineUpload();
+    if (!res.ok) return setMsg($('offlineMsg'), res.error, 'bad');
+    const { sent, left, rejected } = res.data;
+    if (sent === 0 && left === 0) return setMsg($('offlineMsg'), 'Bekleyen işlem yok — hepsi bulutta.', 'ok');
+    const parts = [`${sent} işlem buluta gitti`];
+    if (rejected > 0) parts.push(`${rejected} tanesi işlenemedi (Yönetim'e bildirildi)`);
+    if (left > 0) parts.push(`${left} işlem bekliyor`);
+    setMsg($('offlineMsg'), `${parts.join(' · ')}.`, rejected > 0 || left > 0 ? 'bad' : 'ok');
+  }),
+);
+
 $('bridgeUnpairBtn').addEventListener('click', async () => {
   const res = await bridge.unpairBridge()
   if (!res.ok) return setMsg($('bridgeMsg'), res.error, 'bad')
@@ -780,6 +853,14 @@ function renderPairings(s: StatusSnapshot): void {
   $('pairingsEmpty').classList.toggle('hidden', s.pairings.length > 0);
 }
 
+/** Yazıcı IP'si kendiliğinden güncellendiyse tek satır. */
+function relocationNote(p: PairingView): string | undefined {
+  const r = p.relocation;
+  if (!r) return undefined;
+  const time = new Date(r.at).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return `Adres kendiliğinden güncellendi: ${r.from} → ${r.to} (${time})`;
+}
+
 function pairingCard(p: PairingView): HTMLElement {
   const stations = p.stations.map((st) => STATION_LABEL[st]).join(' · ');
   const [connText, connCls] = STATE_TEXT[p.connection];
@@ -787,6 +868,7 @@ function pairingCard(p: PairingView): HTMLElement {
     title: p.printerName,
     subtitle: `${stations || 'İstasyon yok'} · Sunucu: ${connText}`,
     subtitleTone: connCls,
+    note: relocationNote(p),
     printer: p.local,
     health: p.health,
     onSave: (cfg) => bridge.setPairingPrinter(p.deviceId, cfg),
@@ -814,6 +896,7 @@ function renderStations(s: StatusSnapshot): void {
     host.appendChild(
       printerCard({
         title: `${STATION_LABEL[station]} yazıcısı`,
+        note: (() => { const t = s.printers[station]?.target; return t?.kind === 'network' && t.host === legacy.relocation?.to ? relocationNote(legacy) : undefined; })(),
         printer: s.printers[station],
         health: s.printerHealth[station],
         onSave: (cfg) => bridge.setPrinter(station, cfg),
@@ -829,6 +912,8 @@ interface PrinterCardOptions {
   title: string;
   subtitle?: string;
   subtitleTone?: string;
+  /** Altyazının altında küçük bilgi satırı (ör. adres kendiliğinden güncellendi). */
+  note?: string;
   printer: PrinterConfig | undefined;
   health: { ok: boolean; error?: string } | undefined;
   onSave(cfg: PrinterConfig): Promise<Result<StatusSnapshot>>;
@@ -873,6 +958,12 @@ function printerCard(o: PrinterCardOptions): HTMLElement {
     sub.className = `help${o.subtitleTone ? ` ${o.subtitleTone}` : ''}`;
     sub.textContent = o.subtitle;
     card.appendChild(sub);
+  }
+  if (o.note) {
+    const note = document.createElement('p');
+    note.className = 'help';
+    note.textContent = o.note;
+    card.appendChild(note);
   }
 
   const grid = document.createElement('div');
@@ -1509,12 +1600,33 @@ function renderOffline(s: StatusSnapshot): void {
   const hub = s.offline;
   card.classList.toggle('hidden', !hub || hub.role !== 'hub');
   if (!hub || hub.role !== 'hub') return;
-  const mode = { online: 'İnternet var — beklemede', offline: 'İNTERNET YOK — siparişler burada', draining: 'Buluta aktarılıyor…' }[hub.mode];
+  const manual = hub.manual;
+  const mode = manual
+    ? `ELLE İNTERNETSİZ KİP — siparişler burada${hub.cloudReachable ? ' · internet var' : ' · İNTERNET YOK'}`
+    : { online: 'İnternet var — beklemede', offline: 'İNTERNET YOK — siparişler burada', draining: 'Buluta aktarılıyor…' }[hub.mode];
   const set = (id: string, text: string) => {
     const el = document.getElementById(id);
     if (el) el.textContent = text;
   };
-  set('offlineMode', hub.listening ? mode : `${mode} (ağ ucu kapalı)`);
+  const show = (id: string, visible: boolean) => document.getElementById(id)?.classList.toggle('hidden', !visible);
+  // Elle kip: modül + Sahip izni yoksa kutu hiç görünmez; kip açıksa (izin sonradan
+  // kalksa da) dönüş düğmesi için görünür.
+  show('offlineManualBox', hub.manualAllowed || manual !== null);
+  show('offlineManualInfo', manual !== null);
+  show('offlineManualWarn', manual !== null);
+  show('offlineManualHelp', manual === null);
+  show('offlineManualOnBtn', manual === null);
+  show('offlineManualOffBtn', manual !== null);
+  show('offlineUploadBtn', manual !== null);
+  if (manual) {
+    set('offlineManualBy', manual.by ? `${manual.by} · ${timeOf(manual.since)}` : timeOf(manual.since));
+    set('offlineLastUpload', hub.lastUploadAt ? timeOf(hub.lastUploadAt) : 'Henüz yok');
+    set('offlineAutoUpload', hub.autoUploadMinutes > 0 ? `${hub.autoUploadMinutes} dakikada bir` : "Kapalı — Şimdi yükle'ye basın");
+    const upload = document.getElementById('offlineUploadBtn');
+    if (upload) upload.textContent = hub.pending > 0 ? `Şimdi yükle (${hub.pending})` : 'Şimdi yükle';
+  }
+  const modeText = hub.held ? `${mode} — ${hub.held}` : mode;
+  set('offlineMode', hub.listening ? modeText : `${modeText} (ağ ucu kapalı)`);
   set('offlinePending', String(hub.pending));
   set('offlineRejected', hub.rejected > 0 ? `${hub.rejected} — Yönetim'e bildirildi` : '0');
   set('offlineSnapshot', hub.snapshotAt ? timeOf(hub.snapshotAt) : 'Henüz yok');

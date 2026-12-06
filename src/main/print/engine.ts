@@ -3,7 +3,8 @@ import { log } from '../logger';
 import { EscPosBuilder, renderTicket } from './escpos';
 import { encodeLabel, encodeTsplCalibrate, toMono } from './label/encode';
 import { calibrationBlock, serverStyleTestSlip, serverTicketBytes } from './server-escpos';
-import { printOverNetwork, probeNetworkPrinter } from './network-driver';
+import { printOverNetwork, PrinterUnreachableError, probeNetworkPrinter } from './network-driver';
+import type { NetworkTarget } from './relocator';
 import { NotRetryablePrintError } from './print-errors';
 import { printViaSpooler, probeSpoolerPrinter } from './spooler-driver';
 
@@ -48,10 +49,26 @@ export interface LabelRenderer {
 /** Etikette kopya sınırı (fişte 5): bir çocuğa iki, bir pakete birkaç etiket. */
 const MAX_LABEL_COPIES = 10;
 
+/** Ağ yazıcısı için adres bulma kancaları (üretimde `PrinterRelocator`). */
+export interface NetworkHooks {
+  /** Başarılı baskıdan sonra (MAC öğrenmek için). Beklenmez, fırlatmamalı. */
+  printed?(target: NetworkTarget): void;
+  /** Ulaşılamayan hedefin yeni adresi; bulunamazsa null. */
+  relocate?(target: NetworkTarget): Promise<string | null>;
+  /**
+   * Bağlandıktan sonra, yazmadan önce: adresteki cihaz bu yazıcı mı (MAC)?
+   * Yalnız MAC'i bilinen hedefte çağrılır; `false` → fiş gönderilmez, aranır.
+   */
+  verify?(target: NetworkTarget): Promise<boolean>;
+  /** Testte sahte ağ. */
+  send?: typeof printOverNetwork;
+}
+
 export class PrintEngine {
   constructor(
     private readonly resolve: PrinterResolver,
     private readonly labels?: LabelRenderer,
+    private readonly network: NetworkHooks = {},
   ) {}
 
   async print(job: PrintJob): Promise<void> {
@@ -143,10 +160,40 @@ export class PrintEngine {
 
   private async send(printer: PrinterConfig, bytes: Buffer): Promise<void> {
     if (printer.target.kind === 'network') {
-      await printOverNetwork(printer.target.host, printer.target.port, bytes);
+      await this.sendNetwork(printer.target, bytes);
     } else {
       await printViaSpooler(printer.target.printerName, bytes);
     }
+  }
+
+  /**
+   * Yalnız `PrinterUnreachableError` (bağlantı hiç kurulamadı → tek bayt gitmedi)
+   * yazıcıyı MAC'iyle yeniden aramaya yol açar; bağlandıktan sonraki hata asla —
+   * o zaman yeniden denemek fişi iki kez basardı. Bulursa TEK kez yeni adrese basar.
+   *
+   * MAC'i bilinen yazıcıda bağlantıdan sonra MAC karşılaştırılır: adreste başka
+   * bir cihaz varsa (IP takası) fiş oraya gitmez, yazıcı MAC'iyle aranır.
+   */
+  private async sendNetwork(target: NetworkTarget, bytes: Buffer): Promise<void> {
+    const net = this.network.send ?? printOverNetwork;
+    const verify = this.network.verify;
+    const check = (t: NetworkTarget) => (t.mac && verify ? () => verify(t) : undefined);
+    try {
+      await net(target.host, target.port, bytes, undefined, check(target));
+    } catch (err) {
+      if (!(err instanceof PrinterUnreachableError) || !target.mac || !this.network.relocate) throw err;
+      let moved: string | null = null;
+      try {
+        moved = await this.network.relocate(target);
+      } catch (e) {
+        log.warn('printer relocation failed', e);
+      }
+      if (!moved) throw err;
+      await net(moved, target.port, bytes, undefined, check({ ...target, host: moved }));
+      this.network.printed?.({ ...target, host: moved });
+      return;
+    }
+    this.network.printed?.(target);
   }
 
   async probe(printer: PrinterConfig | undefined): Promise<{ ok: boolean; error?: string }> {

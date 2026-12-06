@@ -110,6 +110,13 @@ export interface HubData {
    * süresi saat geri alınarak uzatılamasın. Eski dosyada yok (0 sayılır).
    */
   clockFloor?: number;
+  /**
+   * Elle internetsiz kip (06.12.2026, backend `docs/CEVRIMDISI-CALISMA.md` §17):
+   * şube BİLEREK yerel çalışıyor — bulut yanıt verse de mod `offline` kalır,
+   * görüntü tazelenir ama adisyonlar buluttan değiştirilmez. `by`: açanın kısa
+   * adı (ajan penceresi). Eski dosyada yok (kip kapalı).
+   */
+  manual?: { since: string; by?: string };
 }
 
 export interface TicketRequest {
@@ -319,10 +326,15 @@ const FEE_LINE_MESSAGE = 'Paket ücreti satırı buradan değiştirilemez — ü
  * değiştirilir (bulut doğru). Bekleyen işlem varsa (kesinti ya da aktarım
  * sürüyor) yerel adisyonlara dokunulmaz — onlar buluttan daha yeni.
  */
-export function acceptSnapshot(data: HubData, snapshot: OfflineSnapshot, now: Date): void {
+/**
+ * `keepOrders`: elle kipte adisyonların tek kaynağı merkez — görüntü (menü,
+ * masalar, personel) tazelenir, adisyonlar yerinde kalır (bulut kipte o
+ * şubenin masa/al götür adisyonuna yazmıyor; aktarılanlar zaten burada).
+ */
+export function acceptSnapshot(data: HubData, snapshot: OfflineSnapshot, now: Date, options: { keepOrders?: boolean } = {}): void {
   data.snapshot = snapshot;
   data.snapshotAt = now.toISOString();
-  if (data.log.length === 0) {
+  if (data.log.length === 0 && !options.keepOrders) {
     // Derin kopya: kesintideki satır ve ödeme eklemeleri görüntünün kendisini değiştirmesin.
     data.orders = snapshot.openOrders.map((order) => ({
       ...order,
