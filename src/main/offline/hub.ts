@@ -1,17 +1,19 @@
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import os from 'node:os';
 
 import type { PrintJob, Station, TicketModel } from '../../shared/types';
 import { log } from '../logger';
-import { grantSecret, verifyOpMac } from './crypto';
+import { grantSecret, pinKey, pinVerifier, signGrant, verifyOpMac } from './crypto';
 import {
   acceptSnapshot,
   acknowledge,
   applyOp,
+  autoBillAllowed,
   billTicket,
   clientView,
   emptyHubData,
+  hubFeatures,
   type ApplyResult,
   type HubData,
   type HubMode,
@@ -20,11 +22,18 @@ import {
 import { HubServer, type HubRoute } from './hub-server';
 import { HubStore, type HubCipher } from './hub-store';
 import {
+  OFFLINE_GRANT_TTL_SECONDS,
   OFFLINE_HUB_PORT,
+  OFFLINE_HUB_CAPS,
+  OFFLINE_PIN_GLOBAL_MAX,
+  OFFLINE_PIN_GLOBAL_WINDOW_SECONDS,
+  OFFLINE_PIN_LOCK_SECONDS,
+  OFFLINE_PIN_MAX_FAILURES,
   OFFLINE_PROTOCOL_VERSION,
   OFFLINE_SYNC_BATCH_MAX,
   type OfflineGrantClaims,
   type OfflineHubPing,
+  type OfflinePinLoginResult,
   type OfflineSnapshot,
   type OfflineSyncResult,
   type SignedOfflineOp,
@@ -127,6 +136,10 @@ export class OfflineHub extends EventEmitter {
   private stopped = true;
   private unprintable = 0;
   private readonly waiters = new Set<() => void>();
+  /** PIN girişi hataları — bilet başına (`gid`) ve merkez genelinde. Bellekte. */
+  private readonly pinFailures = new Map<string, { count: number; until: number }>();
+  private pinGlobal: number[] = [];
+  private pinGlobalUntil = 0;
 
   constructor(private readonly deps: HubDeps) {
     super();
@@ -243,6 +256,8 @@ export class OfflineHub extends EventEmitter {
 
   private ping(): OfflineHubPing | null {
     if (!this.data) return null;
+    // v2: merkezin VE bulutun bildiği yetenekler; boşsa alan yok (eski ekran bugünkü gibi).
+    const features = hubFeatures(this.data.snapshot);
     return {
       hub: true,
       v: OFFLINE_PROTOCOL_VERSION,
@@ -250,6 +265,8 @@ export class OfflineHub extends EventEmitter {
       mode: this.data.mode,
       pending: this.data.log.length,
       snapshotAt: this.data.snapshotAt,
+      ...(features.length > 0 ? { features } : {}),
+      hubCaps: [...OFFLINE_HUB_CAPS],
     };
   }
 
@@ -377,7 +394,11 @@ export class OfflineHub extends EventEmitter {
         const batch = data.log.slice(0, OFFLINE_SYNC_BATCH_MAX);
         const final = data.log.length <= OFFLINE_SYNC_BATCH_MAX;
         this.store.flush();
-        const result = await this.call<{ results: OfflineSyncResult[] }>(token, '/agent/offline/sync', { ops: batch, final });
+        const result = await this.call<{ results: OfflineSyncResult[] }>(token, '/agent/offline/sync', {
+          // Ücret: her işlem kendi damgasını taşır (`feeSnapshotId`), bulut onunla hesaplar.
+          ops: batch,
+          final,
+        });
         if (result.kind === 'network') {
           this.cloudFail();
           return;
@@ -448,12 +469,95 @@ export class OfflineHub extends EventEmitter {
         if (typeof input.orderRef !== 'string') return { error: 'invalid' };
         const ticket = billTicket(data, input.orderRef, claims.name, new Date(this.now()));
         if (!ticket) return { error: 'not-found' };
+        // Kapanışın kendiliğinden fişi; eski istemci alanı göndermez (kendisi süzer).
+        if (input.auto === true) ticket.auto = true;
         this.print(ticket);
         return { ok: true };
       }
       case '/v1/ops':
         return this.acceptOps(claims, input.ops);
+      case '/v1/login':
+        return this.pinLogin(claims, input.pin);
     }
+  }
+
+  /**
+   * KESİNTİDE PIN GİRİŞİ (kullanıcı kararı 06.12.2026, "Ajanla PIN girişi").
+   * Oturumu kapalı cihaz biletiyle gelir (`claims` = bilet; kişi yok). PIN
+   * görüntüdeki doğrulayıcılarla karşılaştırılır; doğruysa merkez o kişiye
+   * izin İMZALAR — bulutun verdiği izinle aynı biçim, süre ve yetki (görüntüde
+   * bulutun hesapladığı `perms`). Bulut aktarımda kişinin etkinliğini, şube
+   * erişimini ve güncel yetkisini yine kendisi denetler.
+   *
+   * Deneme sınırı: bilet başına `OFFLINE_PIN_MAX_FAILURES` hata → kilit; merkez
+   * genelinde pencere başına `OFFLINE_PIN_GLOBAL_MAX` hata → PIN girişi kapanır.
+   * Yalnız bellekte (yeniden başlatma sıfırlar; ajan kendini sık yeniden başlatmaz).
+   */
+  private pinLogin(ticket: OfflineGrantClaims, raw: unknown): OfflinePinLoginResult {
+    const data = this.data;
+    const logins = data?.snapshot?.pinLogins ?? [];
+    if (!data || logins.length === 0) return { error: 'unavailable' };
+    if (typeof raw !== 'string' || !/^\d{4,8}$/.test(raw)) return { error: 'invalid' };
+    const now = this.now();
+    // 24 saat kuralı PIN girişiyle uzamaz: merkez buluta son ulaştığı andan
+    // (`snapshotAt`) 24 saat sonra izin vermez; verdiği izin de o ana kadar.
+    const contactAt = data.snapshotAt ? Date.parse(data.snapshotAt) : Number.NaN;
+    const offlineUntil = contactAt + OFFLINE_GRANT_TTL_SECONDS * 1000;
+    if (!Number.isFinite(offlineUntil) || offlineUntil <= now) return { error: 'expired' };
+    const wait = Math.max(this.pinGlobalUntil, this.pinFailures.get(ticket.gid)?.until ?? 0) - now;
+    if (wait > 0) return { error: 'locked', retryAfterSec: Math.ceil(wait / 1000) };
+
+    const key = Buffer.from(data.hubKey, 'base64url');
+    const verifier = Buffer.from(pinVerifier(pinKey(key), ticket.tid, ticket.bid, raw), 'utf8');
+    const match = logins.find((row) => {
+      const stored = Buffer.from(row.pin, 'utf8');
+      return stored.length === verifier.length && timingSafeEqual(stored, verifier);
+    });
+    if (!match) return this.pinFailed(ticket.gid, now);
+    this.pinFailures.delete(ticket.gid);
+
+    const iat = Math.floor(now / 1000);
+    const claims: OfflineGrantClaims = {
+      v: 1,
+      gid: randomBytes(16).toString('hex'),
+      tid: ticket.tid,
+      bid: ticket.bid,
+      uid: match.uid,
+      name: match.name,
+      perms: match.perms,
+      kv: ticket.kv,
+      iat,
+      exp: Math.min(iat + OFFLINE_GRANT_TTL_SECONDS, Math.floor(offlineUntil / 1000)),
+    };
+    log.info('offline pin login', { gid: claims.gid });
+    return {
+      ok: true,
+      grant: {
+        token: signGrant(key, claims),
+        secret: grantSecret(key, claims.gid).toString('base64url'),
+        expiresAt: new Date(claims.exp * 1000).toISOString(),
+      },
+      user: { id: match.uid, name: match.name, permissions: [...new Set([...match.perms, ...match.screens])] },
+    };
+  }
+
+  private pinFailed(gid: string, now: number): OfflinePinLoginResult {
+    const entry = this.pinFailures.get(gid);
+    // Süresi dolmuş kilit sayacı sıfırlar; kilitsiz hatalar birikir.
+    const expired = entry !== undefined && entry.until > 0 && entry.until <= now;
+    const count = (expired ? 0 : (entry?.count ?? 0)) + 1;
+    const locked = count >= OFFLINE_PIN_MAX_FAILURES;
+    this.pinFailures.set(gid, { count: locked ? 0 : count, until: locked ? now + OFFLINE_PIN_LOCK_SECONDS * 1000 : 0 });
+    if (this.pinFailures.size > 1000) this.pinFailures.clear();
+    const window = OFFLINE_PIN_GLOBAL_WINDOW_SECONDS * 1000;
+    this.pinGlobal = [...this.pinGlobal.filter((at) => now - at < window), now];
+    if (this.pinGlobal.length >= OFFLINE_PIN_GLOBAL_MAX) {
+      this.pinGlobalUntil = now + window;
+      this.pinGlobal = [];
+      log.warn('offline pin login paused: too many failures');
+    }
+    const wait = Math.max(this.pinGlobalUntil, this.pinFailures.get(gid)?.until ?? 0) - now;
+    return wait > 0 ? { error: 'locked', retryAfterSec: Math.ceil(wait / 1000) } : { error: 'pin' };
   }
 
   private acceptOps(claims: OfflineGrantClaims, raw: unknown): { results: (ApplyResult & { opId: string })[]; seq: number } {
@@ -464,27 +568,57 @@ export class OfflineHub extends EventEmitter {
     const secret = grantSecret(key, claims.gid);
     const now = new Date(this.now());
     const results: (ApplyResult & { opId: string })[] = [];
-    for (const entry of ops) {
-      const signed = entry as SignedOfflineOp;
-      const opId = typeof signed?.op?.opId === 'string' ? signed.op.opId : 'unknown';
-      // İşlem, zarfı açan izinle imzalanmış olmalı — başka birinin iznini
-      // taşıyan işlem kabul edilmez.
-      if (!signed || signed.grant === undefined || !verifyOpMac(secret, signed.op, signed.mac)) {
-        results.push({ opId, status: 'rejected', code: 'MAC_INVALID', message: 'İşlem imzası geçersiz', prints: [] });
-        continue;
+    try {
+      for (const entry of ops) {
+        const signed = (entry && typeof entry === 'object' ? entry : null) as SignedOfflineOp | null;
+        const op = signed?.op && typeof signed.op === 'object' && !Array.isArray(signed.op) ? signed.op : null;
+        const opId = typeof op?.opId === 'string' ? op.opId : 'unknown';
+        try {
+          // İşlem, zarfı açan izinle imzalanmış olmalı — başka birinin iznini
+          // taşıyan işlem kabul edilmez. Bozuk zarf (işlem/imza yok) da imzasız sayılır.
+          if (!signed || !op || signed.grant === undefined || typeof signed.mac !== 'string' || !verifyOpMac(secret, op, signed.mac)) {
+            results.push({ opId, status: 'rejected', code: 'MAC_INVALID', message: 'İşlem imzası geçersiz', prints: [] });
+            continue;
+          }
+          const result = applyOp(data, { op, grant: signed.grant, mac: signed.mac, seq: 0 }, claims, now);
+          // Kişi verisi yok: yalnız işlem türü, sonuç, ret kodu ve fiş sayısı.
+          // Ret ve tekrar günlükte görünür ("fiş neden çıkmadı" sorusunun cevabı).
+          const outcome = { kind: op.kind, status: result.status, prints: result.prints.length, ...(result.code ? { code: result.code } : {}) };
+          if (result.status === 'applied') log.debug('offline op', outcome);
+          else log.info('offline op', outcome);
+          // Sonuç fişten ÖNCE: durum zaten değişti, fiş kuyruğu yazamasa da işlem
+          // "uygulandı" döner ve diske yazılır (aşağıda `finally`). Bir fişin
+          // hatası öbür fişleri de durdurmaz.
+          results.push({ ...result, opId, prints: [] });
+          for (const ticket of result.prints) {
+            try {
+              this.print(ticket);
+            } catch (error) {
+              this.unprintable += 1;
+              log.warn('offline ticket not queued', {
+                station: ticket.station,
+                kind: ticket.kind,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        } catch (error) {
+          // Tek bozuk kayıt partiyi yarıda bırakmaz: önceki işlemler uygulandı,
+          // fişleri basıldı — onlar diske yazılmadan cevap dönmemeli.
+          log.warn('offline op failed', { opId, error: error instanceof Error ? error.message : String(error) });
+          results.push({ opId, status: 'rejected', code: 'INVALID', message: 'İşlem okunamadı', prints: [] });
+        }
       }
-      const result = applyOp(data, { op: signed.op, grant: signed.grant, mac: signed.mac, seq: 0 }, claims, now);
-      for (const ticket of result.prints) this.print(ticket);
-      results.push({ ...result, opId, prints: [] });
-    }
-    if (results.some((row) => row.status === 'applied')) {
-      // Cevaptan ÖNCE diske: garsona "tamam" dediğimiz ve fişi basılan işlem,
-      // hemen ardından elektrik gitse de kaybolmamalı.
-      this.persist({ durable: true });
-      // İnternet varken bir istemci merkeze yazdıysa (kendi bağlantısı kopmuş
-      // olabilir) bekletmeden aktar.
-      if (data.mode === 'online') this.setMode('draining');
-      if (data.mode === 'draining') void this.drain();
+    } finally {
+      if (results.some((row) => row.status === 'applied')) {
+        // Cevaptan ÖNCE diske: garsona "tamam" dediğimiz ve fişi basılan işlem,
+        // hemen ardından elektrik gitse de kaybolmamalı.
+        this.persist({ durable: true });
+        // İnternet varken bir istemci merkeze yazdıysa (kendi bağlantısı kopmuş
+        // olabilir) bekletmeden aktar.
+        if (data.mode === 'online') this.setMode('draining');
+        if (data.mode === 'draining') void this.drain();
+      }
     }
     return { results, seq: data.seq };
   }
@@ -539,6 +673,31 @@ export class OfflineHub extends EventEmitter {
     );
     if (ticket.kind === 'BILL') {
       targets = (snapshot?.printers ?? []).filter((printer) => localIds.has(printer.deviceId) && printer.stations.includes('CASHIER'));
+      if (ticket.auto) {
+        // "Ödeme alınınca hesap fişi" kapalı: şubede hiçbir kasa yazıcısı
+        // açık değilse kâğıt yok; bu bilgisayardakilerden yalnız açık olanlar.
+        if (!autoBillAllowed(snapshot?.printers ?? [])) return;
+        if (targets.length > 0) {
+          targets = targets.filter((printer) => printer.autoPrintBill);
+          if (targets.length === 0) return;
+        }
+      }
+    }
+    const flag = ticket.only;
+    if (flag) {
+      // "TAŞINDI" / tek ürün iptal fişi: ayarı kapalı yazıcıya gitmez. İstasyonun
+      // (bu bilgisayarda olsun olmasın) bütün yazıcılarında ayar kapalıysa kâğıt
+      // yok, son çareye de düşmez — çevrimiçinde de basılmaz.
+      const stationPrinters = (snapshot?.printers ?? []).filter(
+        (printer) =>
+          (prepId !== null && printer.prepStationIds.includes(prepId)) ||
+          (printer.prepStationIds.length === 0 && printer.stations.includes(ticket.station)),
+      );
+      if (stationPrinters.length > 0 && stationPrinters.every((printer) => printer[flag] === false)) return;
+      if (targets.length > 0) {
+        targets = targets.filter((printer) => printer[flag] !== false);
+        if (targets.length === 0) return;
+      }
     }
     let routes = targets.map((printer) => printer.deviceId);
     if (routes.length === 0) {
@@ -560,7 +719,8 @@ export class OfflineHub extends EventEmitter {
       createdAt: ticket.at,
       items: ticket.items,
       ...(ticket.totals ? { totals: ticket.totals } : {}),
-      footer: 'ÇEVRİMDIŞI — internet gelince aktarılır',
+      ...(ticket.heading ? { heading: ticket.heading } : {}),
+      footer: ticket.footer ? `${ticket.footer} · ÇEVRİMDIŞI — internet gelince aktarılır` : 'ÇEVRİMDIŞI — internet gelince aktarılır',
     };
     for (const route of routes) {
       this.deps.enqueue({ jobId: `offline:${randomUUID()}`, station: ticket.station, copies: 1, content, route });

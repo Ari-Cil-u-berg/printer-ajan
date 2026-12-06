@@ -159,6 +159,8 @@ export interface TicketModel {
   items: TicketItem[];
   /** Hesap fişinin alt satırları: TOPLAM, İndirim, Ödenen, KALAN. */
   totals?: { label: string; value: string }[];
+  /** Türün başlığı yerine basılır (çevrimdışı "*** TAŞINDI ***"). */
+  heading?: string;
   footer?: string;
 }
 

@@ -127,7 +127,7 @@ export function renderTicket(ticket: TicketModel, printer: PrinterConfig, codepa
 
   b.align('center').style({ bold: true, doubleHeight: true, doubleWidth: true });
   b.line(STATION_TITLE[ticket.station]);
-  b.style({ bold: true, doubleHeight: true }).line(TR_TITLE[ticket.kind]);
+  b.style({ bold: true, doubleHeight: true }).line(ticket.heading ?? TR_TITLE[ticket.kind]);
   b.style().align('left').rule();
 
   b.columns(`Fiş No: ${ticket.orderNo}`, formatTime(ticket.createdAt));
