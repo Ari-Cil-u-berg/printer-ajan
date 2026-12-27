@@ -120,7 +120,17 @@ export function isTextTableSetting(value: unknown): value is string {
 }
 
 export type PrinterTarget =
-  | { kind: 'network'; host: string; port: number }
+  | {
+      kind: 'network';
+      host: string;
+      port: number;
+      /**
+       * Yazıcının MAC adresi (`aa:bb:cc:dd:ee:ff`, küçük harf). Ajan kendisi öğrenir
+       * (ARP); modem yeniden başlayıp IP değişince yazıcıyı bununla yeniden bulur.
+       * Elle girilmez; host/port elle değişince silinir.
+       */
+      mac?: string;
+    }
   | { kind: 'spooler'; printerName: string };
 
 export interface PrinterConfig {
@@ -159,7 +169,82 @@ export interface TicketModel {
   items: TicketItem[];
   /** Hesap fişinin alt satırları: TOPLAM, İndirim, Ödenen, KALAN. */
   totals?: { label: string; value: string }[];
+  /** Türün başlığı yerine basılır (çevrimdışı "*** TAŞINDI ***"). */
+  heading?: string;
   footer?: string;
+}
+
+/**
+ * ETİKET (STICKER) YAZICISI (23.11.2026). Etiket tek çizimdir — ajan kendi içindeki
+ * Chromium'da kurar — ve iki yoldan basılır:
+ *   DRIVER  → işletim sisteminin sürücüsüne sayfa olarak (sürücüsü kurulu her yazıcı),
+ *   TSPL / ZPL / EPL / ESCPOS → aynı çizim 1 bitlik resme çevrilir, yazıcının diliyle
+ *   ham bayt olarak (sürücüsüz; ağ yazıcısı ve hız).
+ * Bluetooth mini yazıcılar (kapalı protokol) kapsam dışı.
+ */
+export const LABEL_LANGUAGES = ['DRIVER', 'TSPL', 'ZPL', 'EPL', 'ESCPOS'] as const;
+export type LabelLanguage = (typeof LABEL_LANGUAGES)[number];
+
+/** `FIT` (0.3.37): satır etiketin genişliğini doldurur (büyük numara); yüksekliği etiketle sınırlı. */
+export const LABEL_TEXT_SIZES = ['S', 'M', 'L', 'XL', 'FIT'] as const;
+export type LabelTextSize = (typeof LABEL_TEXT_SIZES)[number];
+
+/** İki sütunlu satırın bir yanı. `FIT` burada yok (iki yan tek satırda). */
+export const LABEL_PART_SIZES = ['S', 'M', 'L', 'XL'] as const;
+export type LabelPartSize = (typeof LABEL_PART_SIZES)[number];
+export interface LabelTextPart {
+  text: string;
+  size: LabelPartSize;
+  bold?: boolean;
+}
+
+export const LABEL_ALIGNS = ['left', 'center', 'right'] as const;
+export type LabelAlign = (typeof LABEL_ALIGNS)[number];
+
+/** Şablon öğesi — alanları sunucuda ÇÖZÜLMÜŞ, düz metin. Sıra = etiketteki sıra. */
+export type LabelElement =
+  /** `inverse` (0.3.37): siyah bant üstünde beyaz yazı. */
+  | { type: 'text'; text: string; size: LabelTextSize; bold?: boolean; align?: LabelAlign; inverse?: boolean }
+  /** İki sütunlu satır (0.3.37): sol yaslı + sağ yaslı, ör. "No 12 | 17:54". */
+  | { type: 'row'; left: LabelTextPart; right: LabelTextPart }
+  /** QR'ı sunucu üretir (`qrcode`); satır satır '0'/'1' (1 = siyah modül). Ajan SVG çizer. */
+  | { type: 'qr'; rows: string[] }
+  /**
+   * Çizgi barkod (0.3.37): sunucu kodlar (Code 128 / EAN-13), ajana yalnız modül dizisi
+   * gelir ('1' = siyah çubuk modülü). `text` altına basılan okunur değer.
+   */
+  | { type: 'barcode'; bars: string; text?: string }
+  /** `data:image/png;base64,…` — sunucunun küçülttüğü işletme logosu. */
+  | { type: 'logo'; src: string }
+  | { type: 'line' }
+  /** Etiketin çevresine çerçeve (0.3.37); sıradan bağımsız, en çok bir tane. */
+  | { type: 'frame' };
+
+export interface LabelJob {
+  language: LabelLanguage;
+  widthMm: number;
+  heightMm: number;
+  /** Etiketler arası boşluk; 0 = sürekli rulo. */
+  gapMm: number;
+  dpi: 203 | 300;
+  rotate?: 0 | 180;
+  /**
+   * Siyah/beyaz ters çıkarsa (dilin bit yönü cihazda farklıysa) sunucudaki ayarla
+   * düzeltilir — ajan sürümü gerekmeden.
+   */
+  invert?: boolean;
+  /**
+   * İnce ayar (0.3.37): içerik okuma yönünde sağa (+X) / aşağı (+Y) kaydırılır, mm.
+   * Yazıcı etiketi biraz kaydırıyorsa (kâğıt kılavuzu, sensör) hizalama etiketiyle bulunur.
+   */
+  shiftXmm?: number;
+  shiftYmm?: number;
+  /**
+   * Yazıcıyı ruloya tanıt (0.3.37): basmaz, kâğıdı sensörden geçirip etiket ve boşluk
+   * ölçüsünü yazıcıya buldurur (TSPL `GAPDETECT`). Yalnız TSPL; `elements` boş.
+   */
+  calibrate?: boolean;
+  elements: LabelElement[];
 }
 
 export interface PrintJob {
@@ -168,6 +253,8 @@ export interface PrintJob {
   copies: number;
   escpos?: string; // base64 pre-rendered bytes (preferred)
   content?: TicketModel; // structured fallback
+  /** Etiket işi — `escpos`/`content` yerine. Bkz. `LabelJob`. */
+  label?: LabelJob;
   codepage?: string; // overrides printer config
   /**
    * Which pairing delivered the job — its `deviceId`. Stamped LOCALLY on
@@ -248,6 +335,15 @@ export interface PairResponse {
  * pairing has its own token, its own socket and its own local printer, and two
  * printers on the same station (sıcak / soğuk mutfak) stay distinct.
  */
+export interface AddressReport {
+  host: string;
+  port: number;
+  mac: string;
+  /** Eski adres. */
+  from: string;
+  at: string;
+}
+
 export interface PrinterPairing {
   deviceId: string;
   /** "Mutfak Yazıcı" — the name on the panel, so the operator can match them. */
@@ -260,6 +356,13 @@ export interface PrinterPairing {
   pairedAt: string;
   /** The printer on THIS computer that this record prints to. */
   local?: PrinterConfig;
+  /** Yazıcı IP'si kendiliğinden güncellendiyse son değişiklik (pencerede gösterilir). */
+  relocation?: { from: string; to: string; at: string };
+  /**
+   * Buluta bildirilemeyen son adres değişikliği. Yalnız SONUNCUSU tutulur; bir sonraki
+   * başarılı bağlantıda yeniden denenir, 2xx ya da kalıcı red (400/401/403/404) ile silinir.
+   */
+  addressReport?: AddressReport;
   /**
    * Migrated from a ≤0.3.21 single pairing. It keeps routing by station
    * through `AgentConfig.printers`, exactly as it did before the upgrade — a
@@ -530,6 +633,13 @@ export interface StatusSnapshot {
     listening: boolean;
     addresses: string[];
     unprintable: number;
+    /** Elle internetsiz kip (§17). */
+    manual: { since: string; by: string | null } | null;
+    manualAllowed: boolean;
+    cloudReachable: boolean;
+    autoUploadMinutes: number;
+    lastUploadAt: string | null;
+    held?: string | null;
   };
 }
 

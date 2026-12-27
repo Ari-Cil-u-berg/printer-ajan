@@ -1,6 +1,7 @@
-Mutfak fişinde yazıcı ötünce de Türkçe harfler doğru basılıyor.
+İnternet sorunlu olduğunda internetsiz çalışmaya siz geçebilirsiniz; yazıcının adresi değişince ajan yazıcıyı kendisi bulur.
 
-- POS'ta yazıcı için "Fiş çıkınca öt" seçildiğinde mutfak fişi Türkçe ayarınızla (B, C, D, F) ya da görüntü olarak (E) doğru basılır, yazıcı da öter.
-- "Fiş çıkınca öt" ayarı POS'ta Yönetim → Donanım → yazıcı ekranındadır. Bu sürümden eski ajanlarda yazıcı ötmez, fiş her zamanki gibi basılır.
+- Elle internetsiz kip: internet gidip gelirken şubeyi Sahip ya da Müdür PIN'iyle ajandan internetsiz çalışmaya alabilirsiniz. İnternet düzelince "Şimdi yükle" ile bekleyen işlemler gönderilir. Bu özellik işletmenizde açıldıktan sonra görünür.
+- Yazıcının IP adresi değişirse (örneğin modem yeniden başlayınca) ajan yazıcıyı ağda kendisi bulur. Yazıcı ayarını yeniden yapmanız gerekmez. Ajan yazıcıyı, güncellemeden sonraki ilk başarılı baskıda tanır.
+- İki yazıcının adresleri yer değiştirse bile fiş doğru yazıcıya gider.
 
 Yazıcı ve yazarkasa ayarlarınız değişmedi.

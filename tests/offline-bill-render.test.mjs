@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { renderTicket } from '../dist/main/print/escpos.js';
+import { encodeText, renderTicket } from '../dist/main/print/escpos.js';
 
 const printer = { target: { kind: 'network', host: '127.0.0.1', port: 9100 }, codepage: 'CP857', width: 42, cut: true };
 
@@ -32,4 +32,31 @@ test('hesap fişi (BILL): başlık, satır tutarları ve toplamlar basılır; es
     printer,
   ).toString('latin1');
   assert.doesNotMatch(order, /TOPLAM/);
+});
+
+test('çevrimdışı "TAŞINDI" fişi: başlık türün başlığının yerine, alt satır önceki masa', () => {
+  // Bayt düzeyinde karşılaştır: CP857'de Ş/İ latin1 ile çözülünce harf olarak çıkmaz.
+  const has = (buf, text) => buf.includes(encodeText(text, 'CP857'));
+  const moved = renderTicket(
+    {
+      kind: 'ORDER',
+      station: 'KITCHEN',
+      orderNo: 'Ç-4',
+      tableName: 'Masa 3',
+      createdAt: '2026-12-05T18:00:00.000Z',
+      items: [{ qty: 1, name: 'Tost' }],
+      heading: '*** TAŞINDI ***',
+      footer: 'Önceki masa: Masa 1',
+    },
+    printer,
+  );
+  assert.ok(has(moved, '*** TAŞINDI ***'), 'taşıma başlığı basılır');
+  assert.ok(!has(moved, 'SİPARİŞ'), 'türün başlığı basılmaz');
+  assert.ok(has(moved, 'Önceki masa: Masa 1'));
+  const plain = renderTicket(
+    { kind: 'ORDER', station: 'KITCHEN', orderNo: '5', createdAt: '2026-12-05T18:00:00.000Z', items: [{ qty: 1, name: 'Tost' }] },
+    printer,
+  );
+  assert.ok(has(plain, 'SİPARİŞ'), 'sıradan fişte türün başlığı');
+  assert.ok(!has(plain, 'TAŞINDI'));
 });

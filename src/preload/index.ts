@@ -57,6 +57,9 @@ const api = {
   /** Cihaza "hangi kimliği kabul ediyorsun" diye sorar. Salt okunur. */
   diagnoseOkc: () => ipcRenderer.invoke('okc:diagnose'),
   pairBridge: (code: string) => ipcRenderer.invoke('bridge:pair', code),
+  /** Elle internetsiz kip: aç/kapat (Sahip/Müdür PIN'i, bulut doğrular) ve "Şimdi yükle". */
+  offlineManual: (on: boolean, pin: string) => ipcRenderer.invoke('offline:manual', on, pin),
+  offlineUpload: () => ipcRenderer.invoke('offline:upload'),
   unpairBridge: () => ipcRenderer.invoke('bridge:unpair'),
   /** Müşteri ekranı tarayıcı izinleri: durum (sessiz), ver / kaldır (bir kez Windows onayı). */
   customerDisplayStatus: () => ipcRenderer.invoke('customerDisplay:status'),

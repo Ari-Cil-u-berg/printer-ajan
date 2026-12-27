@@ -155,6 +155,44 @@ test('queue + Zjiang-like printer: the ticket goes out ONCE and is acked failed'
   }
 });
 
+test('MAC doğrulaması geçen Zjiang yazıcı fişten sonra bağlantıyı koparır: bir kez gider, yazıcı yeniden aranmaz', async () => {
+  const seen = [];
+  const p = await printer({
+    allowHalfOpen: true,
+    onSocket: (socket) => {
+      socket.once('data', (chunk) => {
+        seen.push(chunk);
+        setTimeout(() => socket.resetAndDestroy(), 50);
+      });
+    },
+  });
+  let verified = 0;
+  let relocated = 0;
+  const target = { kind: 'network', host: '127.0.0.1', port: p.port, mac: 'aa:bb:cc:dd:ee:ff' };
+  const engine = new PrintEngine(() => ({ printer: { target, width: 42, codepage: 'PC857', cut: true }, label: 'Kasa' }), undefined, {
+    verify: async () => {
+      verified += 1;
+      return true;
+    },
+    relocate: async () => {
+      relocated += 1;
+      return '127.0.0.1';
+    },
+  });
+  try {
+    const result = await outcome(
+      engine.print({ jobId: 'zj-mac', station: 'CASHIER', copies: 1, escpos: ticket.toString('base64') }),
+    );
+    assert.equal(result.printed, false);
+    assert.equal(isRetryable(result.err), false);
+    assert.equal(verified, 1);
+    assert.equal(relocated, 0);
+    assert.equal(seen.length, 1);
+  } finally {
+    await p.stop();
+  }
+});
+
 test('nobody listening: still an error the queue retries (unchanged)', async () => {
   const p = await printer();
   const port = p.port;

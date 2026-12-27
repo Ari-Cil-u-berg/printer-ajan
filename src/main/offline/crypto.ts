@@ -4,9 +4,10 @@ import { canonicalJson, type OfflineGrantClaims, type OfflineOp } from './protoc
 
 /**
  * Merkezin kriptografisi — sunucudaki `apps/api/src/offline/offline-keys.ts`
- * ile birebir aynı baytlar (sabit vektörlerle test edilir). Ajan izni
- * İMZALAMAZ, yalnızca doğrular: izin buluttan gelir; ajanın elinde şubenin
- * merkez anahtarı var.
+ * ile birebir aynı baytlar (sabit vektörlerle test edilir). İzin buluttan
+ * gelir, ajan doğrular; TEK istisna kesintide PIN girişi (06.12.2026): PIN
+ * doğruysa ajan o kişiye merkez anahtarıyla izin imzalar (`signGrant`) — bulut
+ * aktarımda kişinin güncel yetkisini ve şube erişimini yine kendisi denetler.
  */
 
 export interface OfflineEnvelope {
@@ -14,6 +15,26 @@ export interface OfflineEnvelope {
   t: number;
   n: string;
   c: string;
+}
+
+/** Cihaz biletinin anahtarı: bilet merkez anahtarıyla doğrulanmaz (izin değil). */
+export function ticketKey(key: Buffer): Buffer {
+  return createHmac('sha256', key).update('device-ticket:v1').digest();
+}
+
+/** PIN doğrulayıcının anahtarı (görüntüdeki `pinLogins[].pin`). */
+export function pinKey(key: Buffer): Buffer {
+  return createHmac('sha256', key).update('offline-pin:v1').digest();
+}
+
+export function pinVerifier(pinKeyBytes: Buffer, tenantId: string, branchId: string, pin: string): string {
+  return createHmac('sha256', pinKeyBytes).update(`${tenantId}:${branchId}:${pin}`).digest('base64url');
+}
+
+/** Sunucunun `signGrant`'ıyla aynı bayt: `b64url(JSON) + "." + b64url(HMAC)`. */
+export function signGrant(key: Buffer, claims: OfflineGrantClaims): string {
+  const body = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  return `${body}.${createHmac('sha256', key).update(body).digest('base64url')}`;
 }
 
 export function grantSecret(key: Buffer, gid: string): Buffer {

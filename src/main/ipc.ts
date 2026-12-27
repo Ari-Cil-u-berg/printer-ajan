@@ -68,8 +68,14 @@ function assertPrinter(value: unknown): PrinterConfig {
   } else {
     throw new Error('Geçersiz yazıcı türü');
   }
+  // Hedef yalnız bilinen alanlarla yeniden kurulur: `mac` pencereden gelmez, ajan öğrenir
+  // (bkz. Agent.carryMac) — eski bir adresin MAC'i yeni adrese yapışmasın.
+  const target: PrinterConfig['target'] =
+    p.target.kind === 'network'
+      ? { kind: 'network', host: p.target.host, port: p.target.port }
+      : { kind: 'spooler', printerName: p.target.printerName };
   return {
-    target: p.target,
+    target,
     codepage: typeof p.codepage === 'string' ? p.codepage : 'CP857',
     ...(isTextTableSetting(p.textTable) ? { textTable: p.textTable } : {}),
     width: ([32, 42, 48] as const).includes(p.width) ? p.width : 42,
@@ -304,6 +310,19 @@ export function registerIpc(
       return agent.status();
     }),
   );
+
+  // --- elle internetsiz kip (§17) ------------------------------------------
+  // PIN yalnız buluta gider (doğrulama orada); burada biçim denetlenir, saklanmaz, loglanmaz.
+
+  ipcMain.handle('offline:manual', (_e, on: unknown, pin: unknown) =>
+    guard(() => {
+      if (typeof on !== 'boolean') throw new Error('Geçersiz istek');
+      if (typeof pin !== 'string' || !/^\d{4,8}$/.test(pin)) throw new Error('PIN 4–8 rakam olmalı');
+      return agent.offlineManual(on, pin);
+    }),
+  );
+
+  ipcMain.handle('offline:upload', () => guard(() => agent.offlineUpload()));
 
   ipcMain.handle('okc:retry', () => guard(() => agent.retryPendingSale()));
 
