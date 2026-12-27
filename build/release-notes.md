@@ -1,7 +1,7 @@
-İnternet sorunlu olduğunda internetsiz çalışmaya siz geçebilirsiniz; yazıcının adresi değişince ajan yazıcıyı kendisi bulur.
+Aynı fişin kendiliğinden tekrar tekrar basılması düzeltildi.
 
-- Elle internetsiz kip: internet gidip gelirken şubeyi Sahip ya da Müdür PIN'iyle ajandan internetsiz çalışmaya alabilirsiniz. İnternet düzelince "Şimdi yükle" ile bekleyen işlemler gönderilir. Bu özellik işletmenizde açıldıktan sonra görünür.
-- Yazıcının IP adresi değişirse (örneğin modem yeniden başlayınca) ajan yazıcıyı ağda kendisi bulur. Yazıcı ayarını yeniden yapmanız gerekmez. Ajan yazıcıyı, güncellemeden sonraki ilk başarılı baskıda tanır.
-- İki yazıcının adresleri yer değiştirse bile fiş doğru yazıcıya gider.
+- Bazı yazıcılar (özellikle Zjiang tipi) fişi bastıktan sonra bağlantıyı düzgün kapatmıyor; ajan bunu hata sayıp aynı fişi yeniden gönderiyordu. Artık tamamı gönderilen fiş kendiliğinden ikinci kez basılmaz.
+- Böyle bir durumda ajan "Kâğıda çıkmadıysa kasadan yeniden basın" uyarısı verir. Önce yazıcıya bakın: fiş çıktıysa yeniden basmanız gerekmez.
+- Yazıcı kapalıysa ya da bağlantı yoksa fiş eskisi gibi yeniden denenir.
 
 Yazıcı ve yazarkasa ayarlarınız değişmedi.
